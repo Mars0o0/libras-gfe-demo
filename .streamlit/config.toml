@@ -1,9 +1,20 @@
 [theme]
 base = "dark"
-primaryColor = "#FF8F3F"
-backgroundColor = "#060B1A"
-secondaryBackgroundColor = "#101C3D"
-textColor = "#F4F7FF"
+primaryColor = "#FF9A3D"
+backgroundColor = "#060C26"
+secondaryBackgroundColor = "#0B1646"
+textColor = "#B9C4E4"
+linkColor = "#FF9A3D"
+font = "Plus Jakarta Sans:https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap, sans-serif"
+headingFont = "Plus Jakarta Sans:https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap, sans-serif"
 
 [server]
+headless = true
 maxUploadSize = 10
+
+[client]
+toolbarMode = "viewer"
+showSidebarNavigation = false
+
+[browser]
+gatherUsageStats = false
