@@ -1,607 +1,1087 @@
-import os, sys, json, html, base64
-import numpy as np
+"""Libras GFE Classifier: the Streamlit demo (design V7).
+
+Seven pages: Home, The Study, Demo, Take Action, Explore the Face, How It Works, About.
+The model code is NOT here. It comes from the frozen Phase 2 files:
+    src/      cv_pipeline.py, inference.py, ... (photo -> 100 points -> MLP -> 9 scores)
+    models/   model_weights.npz, final_scaler.pkl, zone_weights.json, face_landmarker.task, ...
+This file only draws the pages and calls inference.predict_gfe().
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import io
+import json
+import os
+import re
+import sys
+import threading
+
 import cv2
+import numpy as np
 import streamlit as st
 from PIL import Image, ImageOps
 
+DESIGN_V7 = True  # Phase 3 Cell 10 looks for this marker: no old-wording text patches needed
+
+# ---------------------------------------------------------------- paths and settings
 BASE = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(BASE + "/src")
-st.set_page_config(page_title="Libras GFE Lab", page_icon="🙂", layout="wide", initial_sidebar_state="collapsed")
+SRC = os.path.join(BASE, "src")
+MODELS = os.path.join(BASE, "models")
+ASSETS = os.path.join(BASE, "assets")
+EXAMPLES = os.path.join(BASE, "examples")
+MAX_SIDE = 1280  # same resize as the Phase 2 batch tests and the Gradio check
+PHOTO_TYPES = ("jpg", "jpeg", "png")
 
-MAX_SIDE = 1280
-LIVE_URL = "https://libras-gfe-demo-evvt6cxhgmxhmhxfsxudfx.streamlit.app/"
+# ---------------------------------------------------------------- facts shown on the pages (edit here)
+MACRO_F1 = 0.714  # test macro-F1 of the MLP (A+B mixed, 80/10/10)
 
+# key, display name, definition, active frames in the dataset
+EXPRESSIONS = [
+    ("affirmative", "Affirmative", "Marks a statement as true or positive.", 942),
+    ("conditional", "Conditional", "Marks the “if” part of a sentence.", 1137),
+    ("doubt_question", "Doubt question", "A question that expresses uncertainty.", 1271),
+    ("emphasis", "Emphasis", "Stresses a word or idea.", 861),
+    ("negative", "Negative", "Marks negation in a sentence.", 1240),
+    ("relative", "Relative", "Adds detail about a noun.", 1194),
+    ("topics", "Topics", "Sets the topic before the comment.", 827),
+    ("wh_question", "WH question", "Who, what, where, when and why questions.", 1158),
+    ("yn_question", "Yes/no question", "Questions answered with yes or no.", 1247),
+]
+NAME = {k: n for k, n, _, _ in EXPRESSIONS}
 
-@st.cache_resource(show_spinner="Loading the model (first visit takes a moment)...")
-def load_models():
-    import inference, cv_pipeline, overlay_view
-    zall = json.load(open(BASE + "/models/zone_weights.json"))
-    return inference, cv_pipeline, overlay_view, zall
+# Test F1 per class, from per_class_f1.csv (as in design V7).
+# NOTE: the MLP values average to 0.695, not 0.714. Re-copy them from the final run if they are stale.
+F1_MLP = {"affirmative": 0.575, "conditional": 0.639, "doubt_question": 0.833, "emphasis": 0.809,
+          "negative": 0.727, "relative": 0.360, "topics": 0.475, "wh_question": 0.987, "yn_question": 0.846}
+F1_BASELINE = {"affirmative": 0.422, "conditional": 0.701, "doubt_question": 0.816, "emphasis": 0.759,
+               "negative": 0.681, "relative": 0.360, "topics": 0.279, "wh_question": 0.987, "yn_question": 0.721}
 
-
-inference, cv_pipeline, overlay_view, ZALL = load_models()
-PER_EXPR = ZALL.get("per_expression")
-
-# ================================================================ content
-EXPRESSIONS = {
-    "affirmative": ("Affirmative", "Used when making a statement, to assert that something is true. The dataset paper calls it \"assertion\". Head nodding (up and down) goes with it.",
-                    "Asserts that a statement is true. Goes with head nodding."),
-    "conditional": ("Conditional", "Marks the \"if\" part of a sentence: a condition that must hold for the main clause.",
-                    "Marks the \"if\" part of a sentence."),
-    "doubt_question": ("Doubt Question", "Looks like a question but does not expect an answer. It draws attention to the information that follows. The paper links it with lowered eyebrows and a compressed mouth.",
-                       "Looks like a question but expects no answer."),
-    "emphasis": ("Emphasis", "Highlights the new or important information in what is being said. The paper calls it \"focus\".",
-                 "Highlights the new or important information."),
-    "negative": ("Negative", "Marks a negative sentence (\"not\", \"no\"). The paper links it with lowered eyebrows, a downturned mouth and a side-to-side head shake.",
-                 "Marks a negative sentence (\"not\", \"no\")."),
-    "relative": ("Relative", "Marks a clause that gives more information about something, as in \"the person who...\".",
-                 "Adds information: \"the person who...\"."),
-    "topics": ("Topics", "Moves the topic of the sentence to the front, to say what it is about before commenting on it.",
-               "Puts the topic first: what the sentence is about."),
-    "wh_question": ("WH Question", "Asks who, what, when, where, how or why.",
-                    "Asks who, what, when, where, how or why."),
-    "yn_question": ("Yes/No Question", "Asks a question that can be answered with yes or no.",
-                    "Asks a question answered with yes or no."),
+ZONE_ORDER = ["eyebrows", "eyes", "nose", "mouth", "face_contour"]
+ZONE_NAME = {"eyebrows": "Eyebrows", "eyes": "Eyes", "nose": "Nose", "mouth": "Mouth", "face_contour": "Face contour"}
+ZONE_TEXT = {
+    "eyebrows": ("Brow height and shape.", "30 of the 100 points, including the line just above the brows."),
+    "eyes": ("Openness and lid outline.", "18 points. The eyes are levelled, and eye distance is the unit of scale."),
+    "nose": ("Bridge and tip. The anchor for normalization.", "13 points. The nose tip is placed at the origin."),
+    "mouth": ("Lip opening, corners and shape.", "20 points around the lips."),
+    "face_contour": ("Jaw outline. It also moves when the head turns.",
+                     "19 points. Changes with head pose, so use a front-facing photo."),
 }
+# same colours and rule as src/overlay_view.py: top third red, middle amber, bottom third green
+RANK_RED, RANK_AMBER, RANK_GREEN = (230, 50, 50), (245, 170, 30), (60, 180, 90)
+SCORE_HUES = ["#FF9A3D", "#F2C16B", "#6EE7B7", "#3CC7C0", "#4FB0FF", "#6F8DFF", "#A08BFF", "#E879B0", "#FF4D63"]
+# example photo tag -> the expression the person was asked to pose (only for the caption)
+POSED = {"whq": "WH question", "ynq": "Yes/no question", "neg": "Negative", "cond": "Conditional",
+         "topic": "Topics", "aff": "Affirmative", "emph": "Emphasis", "rel": "Relative", "doubt": "Doubt question"}
+
+TEAM = [  # name, role, email: fill in before the final demo
+    ("To be added", "To be added", "To be added"),
+    ("To be added", "To be added", "To be added"),
+    ("To be added", "To be added", "To be added"),
+]
+
+PAGES: dict = {}  # filled by build_pages()
 
 
-def nice(name):
-    return EXPRESSIONS.get(name, (name.replace("_", " ").capitalize(), "", ""))[0]
+# ---------------------------------------------------------------- data
+def rank_colours(weights: dict) -> dict:
+    """Same rule as overlay_view._rank_colours: rank, not size, decides the colour."""
+    zones = sorted(weights, key=weights.get, reverse=True)
+    out = {}
+    for k, z in enumerate(zones):
+        frac = (k + 0.5) / len(zones)
+        out[z] = RANK_RED if frac < 1 / 3 else (RANK_AMBER if frac < 2 / 3 else RANK_GREEN)
+    return out
 
 
-def h(s):
-    return " ".join(s.split())
+def hexrgb(rgb) -> str:
+    return "#%02X%02X%02X" % tuple(rgb)
 
 
-def esc(s):
-    return html.escape(str(s))
+@st.cache_data(show_spinner=False)
+def load_zone_weights() -> dict:
+    """models/zone_weights.json: 'overall' (model-level) and, if usable, 'per_expression'."""
+    fallback = {z: 1.0 / len(ZONE_ORDER) for z in ZONE_ORDER}
+    try:
+        with open(os.path.join(MODELS, "zone_weights.json"), encoding="utf-8") as f:
+            raw = json.load(f)
+        overall = {z: float(raw["overall"][z]) for z in ZONE_ORDER}
+    except Exception as e:  # keep the static pages alive; the Demo page reports the real error
+        return {"overall": fallback, "per": {}, "ok": False, "error": repr(e)}
+    per = {}
+    pe = raw.get("per_expression")
+    if isinstance(pe, dict):
+        for key in NAME:
+            d = pe.get(key)
+            if isinstance(d, dict) and all(z in d for z in ZONE_ORDER):
+                v = {z: max(float(d[z]), 0.0) for z in ZONE_ORDER}  # ablation drops can be negative
+                if sum(v.values()) > 0:
+                    per[key] = v
+    return {"overall": overall, "per": per, "ok": True, "error": ""}
 
 
-def data_uri(rel):
-    p = os.path.join(BASE, rel)
-    if os.path.exists(p):
-        return "data:image/jpeg;base64," + base64.b64encode(open(p, "rb").read()).decode()
-    return ""
+@st.cache_data(show_spinner=False)
+def asset_uri(name: str) -> str:
+    path = os.path.join(ASSETS, name)
+    if not os.path.exists(path):
+        return ""
+    mime = "image/png" if name.endswith(".png") else "image/jpeg"
+    with open(path, "rb") as f:
+        return f"data:{mime};base64," + base64.b64encode(f.read()).decode()
 
 
-# ================================================================ look (copied from Libras_GFE_Lab.html)
-CSS = r'''@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Mono:wght@400;700&display=swap');
-:root{--bg:#060B1A;--card:#101C3D;--line:#25396B;--tx:#F4F7FF;--mu:#9FB0D3;--or:#FF8F3F;--teal:#2DD4BF;--bl:#4C7BF4;--red:#FF5A5F}
-html,body,.stApp{font-family:"Plus Jakarta Sans",system-ui,sans-serif !important;color:var(--tx)}
-.stApp{background:radial-gradient(900px 500px at 85% -5%,#2147b055,transparent),radial-gradient(700px 500px at 0% 60%,#1a3a8a30,transparent),linear-gradient(#060B1A,#0A1632 55%,#0E2050) fixed !important}
-[data-testid="stHeader"],[data-testid="stToolbar"],[data-testid="stDecoration"],#MainMenu,footer{display:none !important}
-[data-testid="stMainBlockContainer"],.block-container{padding:0 !important;max-width:none !important}
-[data-testid="stMainBlockContainer"] [data-testid="stVerticalBlock"]{gap:0}
+@st.cache_data(show_spinner=False)
+def layer_uri(zone: str, rgb: tuple) -> str:
+    """Region layer from the design, recoloured to the CURRENT importance rank."""
+    path = os.path.join(ASSETS, f"layer_{zone}.png")
+    if not os.path.exists(path):
+        return ""
+    a = np.array(Image.open(path).convert("RGBA"))
+    a[a[..., 3] > 0, :3] = rgb
+    buf = io.BytesIO()
+    Image.fromarray(a).save(buf, "PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def rgb_uri(rgb: np.ndarray, quality: int = 88) -> str:
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, "JPEG", quality=quality)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def thumb_uri(rgb: np.ndarray, side: int = 520) -> str:
+    s = side / max(rgb.shape[:2])
+    small = cv2.resize(rgb, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else rgb
+    return rgb_uri(np.ascontiguousarray(small), 80)
+
+
+@st.cache_resource(show_spinner="Loading the face model. The first load takes a moment.")
+def load_engine():
+    """Imports the frozen src/ code once per server (MLP, scaler and MediaPipe load here)."""
+    if SRC not in sys.path:
+        sys.path.insert(0, SRC)
+    import cv_pipeline  # noqa: E402
+    import inference  # noqa: E402
+    return inference, cv_pipeline
+
+
+_PREDICT_LOCK = threading.Lock()  # one shared MediaPipe landmarker: one photo at a time
+
+
+def decode_photo(data: bytes):
+    """Bytes -> RGB uint8 array, upright and at most MAX_SIDE. None if it is not a readable image."""
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            im = ImageOps.exif_transpose(im)  # phone photos; cv2.imread did this in Phase 2
+            rgb = np.asarray(im.convert("RGB"))
+    except Exception:
+        return None
+    s = MAX_SIDE / max(rgb.shape[:2])
+    if s < 1:
+        rgb = cv2.resize(rgb, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    return np.ascontiguousarray(rgb)
+
+
+def run_model(rgb: np.ndarray, use_clahe: bool) -> dict:
+    try:
+        inference, _ = load_engine()
+        with _PREDICT_LOCK:
+            annotated, msg, scores, zones = inference.predict_gfe(rgb, use_clahe=use_clahe)
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+    m = re.search(r"raw score\s*\(?\s*([-+]?\d+(?:\.\d+)?)", msg or "")
+    return {
+        "scores": {k: float(v) for k, v in (scores or {}).items()},
+        "zones": {k: float(v) for k, v in (zones or {}).items()},
+        "msg": msg or "",
+        "raw": float(m.group(1)) if m else None,
+        "img": rgb_uri(annotated) if annotated is not None else "",
+        "clahe": use_clahe,
+    }
+
+
+def example_photos() -> list:
+    if not os.path.isdir(EXAMPLES):
+        return []
+    return sorted(f for f in os.listdir(EXAMPLES) if f.lower().endswith(tuple("." + t for t in PHOTO_TYPES)))[:3]
+
+
+# ---------------------------------------------------------------- html helpers
+E = html.escape
+
+
+def pct(v: float) -> str:
+    return "<0.1%" if v < 0.001 else f"{100 * v:.1f}%"
+
+
+def bar_rows(rows, cls="rb", scale=None) -> str:
+    """rows: (label, value 0..1, colour, is_top). Width is value/scale."""
+    scale = scale or max([r[1] for r in rows] + [1e-9])
+    out = []
+    for label, v, colour, top in rows:
+        w = max(0.4, min(100.0, 100 * v / scale))
+        out.append(f'<div class="{cls}{" top" if top else ""}"><span>{E(label)}</span>'
+                   f'<span class="t"><span class="f" style="width:{w:.1f}%;background:{colour}"></span></span>'
+                   f'<span class="v">{pct(v)}</span></div>')
+    return "".join(out)
+
+
+def zone_bar_rows(weights: dict, cls="rb") -> str:
+    tot = sum(weights.values()) or 1.0
+    share = {z: weights[z] / tot for z in weights}
+    cols = rank_colours(weights)
+    order = sorted(share, key=share.get, reverse=True)
+    return bar_rows([(ZONE_NAME.get(z, z), share[z], hexrgb(cols[z]), False) for z in order], cls, scale=0.40)
+
+
+def cta(page_key: str, label: str, style: str, slot: str) -> None:
+    """A page link that looks like the design's buttons: orange, ghost, royal, dark, light or link."""
+    with st.container(key=f"cta_{style}_{slot}"):
+        st.page_link(PAGES[page_key], label=label)
+
+
+# ---------------------------------------------------------------- styles
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Mono&display=swap');
+:root{
+  --midnight:#060C26; --deep:#0B1646; --indigo:#14257A; --royal:#2C4FE0; --bright:#4A6BFF;
+  --paper:#B9C5E2; --paper2:#C8D2EB; --orange:#FF9A3D; --coral:#FF4D63; --ink:#0B1437; --white:#FFFFFF;
+  --head:#EEF2FF; --body:#B9C4E4; --mute:#8E9BC6; --line:rgba(200,214,255,.14);
+  --sans:"Plus Jakarta Sans",system-ui,-apple-system,"Segoe UI",sans-serif; --mono:"Space Mono",ui-monospace,monospace;
+  --ease:cubic-bezier(.2,.7,.2,1); --gutter:2rem; --maxw:1240px;
+  --edge:max(var(--gutter), calc(50vw - var(--maxw) / 2 + var(--gutter)));
+}
+/* ---------- Streamlit chrome ---------- */
+.stApp{background:var(--midnight);color:var(--body)}
+[data-testid="stHeader"],[data-testid="stToolbar"],[data-testid="stDecoration"]{display:none!important}
 [data-testid="stMain"]{overflow-x:hidden}
-.lx{font-family:"Plus Jakarta Sans",system-ui,sans-serif}
-.lx div,.lx span,.lx b,.lx em,.lx i,.lx small{font-family:"Plus Jakarta Sans",system-ui,sans-serif}
-/* header */
-.st-key-hdr{position:sticky;top:0;z-index:50;padding:14px 5vw;background:#060B1Acc;backdrop-filter:blur(12px);border-bottom:1px solid #ffffff12;gap:0 !important}
-.st-key-hdr [data-testid="stHorizontalBlock"]{flex-wrap:nowrap !important;align-items:center;gap:0 !important}
-.st-key-hdr [data-testid="stColumn"]{flex:0 0 auto !important;width:auto !important;min-width:0 !important}
-.st-key-hdr [data-testid="stColumn"]:nth-child(6){flex:1 1 auto !important}
-.logo{display:flex;align-items:center;gap:12px}
-.mk{width:44px;height:44px;flex:none;filter:drop-shadow(0 6px 14px #2447A899)}
-.wm{display:flex;flex-direction:column;line-height:1}
-.wm b{font:800 25px "Plus Jakarta Sans",sans-serif;letter-spacing:-.03em;color:#fff}
-.wm small{font:700 10px "Space Mono",monospace;letter-spacing:.36em;color:var(--or);margin-top:6px}
-[class*="st-key-nav_"] button{background:transparent !important;border:0 !important;border-bottom:3px solid transparent !important;border-radius:0 !important;box-shadow:none !important;color:#cfd9f5 !important;font:700 15px "Space Mono",monospace !important;padding:6px 0 !important;min-height:0 !important;height:auto !important}
-[class*="st-key-nav_"] button p{font:700 15px "Space Mono",monospace !important;color:inherit !important;margin:0 !important}
-[class*="st-key-nav_"] button:hover{color:var(--or) !important}
-.st-key-nav_home{margin-left:48px;padding-left:28px;border-left:2px solid var(--or);margin-right:28px}
-.st-key-nav_study,.st-key-nav_demo{margin-right:28px}
-.pill{display:flex;align-items:center;gap:8px;font:600 12px "Plus Jakarta Sans",system-ui,sans-serif;padding:8px 14px;border:1px solid var(--line);border-radius:99px;background:#0f1d44;color:#fff;width:max-content;margin-left:auto}
-.pill svg{width:16px;height:16px}
-/* buttons */
-[class*="st-key-bl_"] button,[class*="st-key-or_"] button,[class*="st-key-gh_"] button,[class*="st-key-ol_"] button,[class*="st-key-dk_"] button{display:inline-flex;align-items:center;justify-content:center;gap:12px;font:800 16px "Plus Jakarta Sans",sans-serif !important;letter-spacing:.04em;padding:16px 28px !important;border-radius:99px !important;border:0 !important;color:#fff !important;background:linear-gradient(135deg,#3B63D6,#2A4AA8) !important;box-shadow:0 10px 30px -10px #3B63D6,inset 0 1px #ffffff30 !important;transition:.2s;min-height:0 !important;height:auto !important}
-[class*="st-key-bl_"] button p,[class*="st-key-or_"] button p,[class*="st-key-gh_"] button p,[class*="st-key-ol_"] button p,[class*="st-key-dk_"] button p{font:inherit !important;color:inherit !important;margin:0 !important}
-[class*="st-key-bl_"] button:hover,[class*="st-key-or_"] button:hover,[class*="st-key-gh_"] button:hover,[class*="st-key-dk_"] button:hover{transform:translateY(-2px)}
-[class*="st-key-or_"] button{background:linear-gradient(135deg,#FF9A4D,#F27A1F) !important;color:#1a0c00 !important;box-shadow:0 12px 30px -10px #FF8F3F,inset 0 1px #ffffff55 !important}
-[class*="st-key-gh_"] button{background:#1b2c5e !important;box-shadow:none !important;border:1px solid var(--line) !important}
-[class*="st-key-sm_"] button{padding:11px 22px !important;font-size:14px !important}
-[class*="st-key-sm_"] button p{font-size:14px !important}
-[class*="st-key-dk_"] button{background:#0B1220 !important;color:#fff !important;box-shadow:0 12px 30px -12px #000 !important}
-[class*="st-key-ol_"] button{background:transparent !important;color:#1a0c00 !important;border:2px solid #1a0c00 !important;box-shadow:none !important}
-[class*="st-key-on_"] button{border:1px solid var(--teal) !important;color:var(--teal) !important}
-[class*="st-key-bl_"],[class*="st-key-or_"],[class*="st-key-gh_"],[class*="st-key-ol_"],[class*="st-key-dk_"]{width:fit-content}
-button:disabled{opacity:.45 !important}
-/* hero */
-.st-key-hero{position:relative;overflow:hidden;padding:7vh 5vw 150px;min-height:78vh}
-.st-key-hero [data-testid="stElementContainer"]{position:static}
-.hero-face{position:absolute;right:0;top:0;bottom:0;width:min(48vw,640px);background:var(--f1) center/cover;-webkit-mask-image:radial-gradient(ellipse 80% 85% at 62% 48%,#000 55%,transparent 100%);mask-image:radial-gradient(ellipse 80% 85% at 62% 48%,#000 55%,transparent 100%)}
-.hero-tx{position:relative;max-width:min(720px,56%)}
-.h1{font-size:clamp(46px,7.4vw,104px);line-height:.98;margin:0 0 28px;font-weight:800;letter-spacing:-.03em;color:#fff}
-.h1 .a,.big .a{background:linear-gradient(90deg,#FF8F3F,#FFB56E);-webkit-background-clip:text;background-clip:text;color:transparent}
-.h1 .b{color:var(--red)}
-.lead{font-size:clamp(16px,1.5vw,20px);line-height:1.65;color:#c5d2f0;margin:0 0 36px;max-width:560px}
-.st-key-hero [class*="st-key-bl_"]{position:relative}
-.panel{position:relative;z-index:2;margin-top:-60px;background:#E9EEF8;color:#0B1220;border-radius:44px 44px 0 0;padding:44px 5vw 56px;display:flex;flex-wrap:wrap;gap:28px;align-items:center;justify-content:space-between}
-.panel .ph{font-size:clamp(26px,3.4vw,44px);line-height:1.08;margin:0;letter-spacing:-.02em;max-width:640px;font-weight:800;color:#0B1220}
-.stats{display:flex;gap:14px;flex-wrap:wrap}
-.stats>div{background:#fff;border-radius:18px;padding:14px 20px;box-shadow:0 8px 24px -14px #0b1b4a88}
-.stats b{display:block;font-size:28px;color:#2A4AA8}.stats span{font-size:13px;color:#51608a}
-/* study */
-.study{display:grid;grid-template-columns:230px 1fr 440px;gap:30px;padding:30px 5vw 20px 0}
-.sface{background:var(--f2) right center/cover;-webkit-mask-image:linear-gradient(90deg,#000 55%,transparent);mask-image:linear-gradient(90deg,#000 55%,transparent);min-height:640px}
-.t{font-size:clamp(26px,2.6vw,34px);margin:0 0 18px;font-weight:600;display:flex;align-items:center;gap:20px;letter-spacing:-.01em;color:#fff}
-.t::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,#ffffff70,transparent)}
-.card,[class*="st-key-card_"]{background:linear-gradient(160deg,#15264F,#0F1B3C);border:1px solid var(--line);border-radius:20px;box-shadow:0 24px 40px -24px #000c,inset 0 1px #ffffff12}
-.gfe{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-.g{display:flex;gap:14px;align-items:center;padding:16px 18px;transition:.2s}
-.g:hover{border-color:var(--or);transform:translateY(-2px)}
-.g i{font:700 15px "Space Mono",monospace;font-style:normal;color:var(--or);min-width:40px;height:40px;display:grid;place-items:center;border-radius:12px;background:#FF8F3F1c}
-.g b{display:block;font-size:16px;color:#fff}.g span{font-size:12.5px;color:var(--mu);line-height:1.45;display:block;margin-top:2px}
-.g.w{grid-column:1/-1;justify-self:center;width:calc(50% - 8px)}
-.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:22px;margin-bottom:34px}
-.st{padding:18px 12px;text-align:center;position:relative}
-.st:not(:last-child)::after{content:"";position:absolute;right:-17px;top:50%;border:7px solid transparent;border-left:10px solid var(--or);transform:translateY(-50%)}
-.st svg{width:46px;height:46px;stroke:#fff;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;margin-bottom:10px}
-.st b{display:block;font-size:14px;color:#fff}.st span{font-size:11.5px;color:var(--mu);display:block;margin-top:6px;line-height:1.4}
-.ck{display:flex;flex-direction:column;gap:11px;flex:1}
-.ck>div{display:flex;align-items:center;gap:12px;font-size:14.5px;color:#fff}
-.ck svg{width:24px;height:24px;flex:none}
-.bb{display:flex;gap:18px;align-items:center;margin-bottom:22px}
-.bb>svg{width:132px;flex:none;stroke:#fff;fill:none;stroke-width:3.5;stroke-linecap:round;stroke-linejoin:round}
-.priv{display:flex;gap:16px;align-items:center;padding:18px 22px}
-.priv svg{width:40px;flex:none}.priv b{display:block;color:var(--or);font-size:15px;margin-bottom:3px}.priv span{font-size:13px;color:var(--mu)}
-.st-key-cta{padding:8px 5vw 60px;align-items:center}
-/* demo */
-.st-key-dwrap{padding:34px 5vw 70px;max-width:1500px;margin:0 auto;width:100%;gap:22px !important}
-.st-key-dwrap [data-testid="stColumn"]{display:flex;flex-direction:column}
-.st-key-dwrap [data-testid="stColumn"]>[data-testid="stVerticalBlock"]{flex:1}
-.st-key-dwrap [data-testid="stLayoutWrapper"]:has(>[class*="st-key-card_"]){flex:1;display:flex;flex-direction:column}
-.st-key-dwrap [class*="st-key-card_"]{flex:1}
-[class*="st-key-gh_sm_ex_"] button{padding:8px 6px !important;font-size:12px !important;letter-spacing:0}
-[class*="st-key-gh_sm_ex_"] button p{font-size:12px !important}
-.dh{display:flex;flex-wrap:wrap;gap:20px;align-items:flex-end;justify-content:space-between;margin-bottom:4px}
-.dh .dt{margin:0;font-size:clamp(30px,3.6vw,46px);letter-spacing:-.02em;font-weight:800;color:#fff}.dh .dp{margin:8px 0 0;color:var(--mu);max-width:520px;line-height:1.55}
-.stp{display:flex;gap:8px;margin:0;padding:0;flex-wrap:wrap}
-.stp>div{display:flex;align-items:center;gap:10px;padding:7px 16px 7px 7px;border:1px solid var(--line);border-radius:99px;font-size:13px;color:var(--mu);background:#0f1d44}
-.stp i{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;background:#1b2c5e;font:700 12px "Space Mono",monospace;font-style:normal}
-.stp .on{color:#fff;border-color:var(--or)}.stp .on i{background:var(--or);color:#1a0c00}.stp .done{color:#fff}.stp .done i{background:var(--teal);color:#062a3a}
-.st-key-dwrap [data-testid="stHorizontalBlock"]{gap:22px !important;align-items:stretch}
-[class*="st-key-card_"]{padding:22px;gap:.8rem !important;margin-bottom:0}
-.dg2row{margin-top:22px}
-.h4{margin:0 0 4px;font-size:17px;color:var(--or);display:flex;gap:12px;align-items:baseline;font-weight:700}
-.h4 em{font:700 26px "Space Mono",monospace;font-style:normal;color:#fff}
-.dz{border:1.5px dashed #3E5AA0;border-radius:14px;display:grid;place-items:center;text-align:center;color:var(--mu);font-size:13px;padding:16px;background:#0b17382e;min-height:120px}
-.st-key-view{border:1.5px dashed #3E5AA0;border-radius:14px;padding:12px;background:#0b17382e;min-height:400px;justify-content:center}
-.st-key-view [data-testid="stImage"] img{border-radius:10px}
-.tips{margin:6px 0 4px}.tips .th{margin:0 0 10px;color:var(--or);font-size:15px;font-weight:700;display:flex;gap:8px;align-items:center}
-.tips .ck>div{font-size:12.5px;color:#d6e0fa}.tips .ck svg{width:18px;height:18px}
-.bars{display:flex;flex-direction:column;gap:11px;justify-content:center;border:1.5px dashed #3E5AA0;border-radius:14px;padding:20px;background:#0b17382e}
-.bar{display:grid;grid-template-columns:112px 1fr 44px;gap:10px;align-items:center;font-size:12.5px;color:var(--mu)}
-.bar.top{color:#fff;font-weight:700}
-.bar s{display:block;height:8px;border-radius:99px;background:#1a2a5c;overflow:hidden;text-decoration:none}
-.bar u{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#FF8F3F,#FFB56E);animation:grow 1s cubic-bezier(.2,.8,.2,1) both;text-decoration:none}
-@keyframes grow{from{width:0 !important}}
-.bar em{font:12px "Space Mono",monospace;font-style:normal;text-align:right}
-.hint{font-size:12px;color:var(--mu);margin:2px 0 0;line-height:1.5}
-.note{border-left:2px solid var(--or);padding:2px 0 2px 14px;font-size:13.5px;color:#d6e0fa;line-height:1.55;margin-top:6px}
-.note b{color:#fff}
-.legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--mu);font-size:12px}
-.legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:6px;vertical-align:-1px}
-/* uploader / camera */
-[data-testid="stFileUploaderDropzone"]{border:1.5px dashed #3E5AA0 !important;border-radius:14px !important;background:#0b17382e !important;min-height:150px;justify-content:center}
-[data-testid="stFileUploaderDropzone"] *{color:var(--mu) !important}
-[data-testid="stFileUploaderDropzone"] button{background:linear-gradient(135deg,#FF9A4D,#F27A1F) !important;color:#1a0c00 !important;border:0 !important;border-radius:99px !important;font-weight:800 !important}
-[data-testid="stFileUploaderDropzone"] button *{color:#1a0c00 !important}
-[data-testid="stFileUploader"] label{display:none}
-[data-testid="stFileUploaderDropzone"]::before{content:"Drag and drop a photo here";color:#fff;font-weight:700;font-size:14px;margin-bottom:8px}
-[data-testid="stFileUploaderDropzone"]{flex-direction:column;text-align:center}
-[data-testid="stImage"] img{border-radius:12px}
-[data-testid="stCaptionContainer"]{color:var(--mu)}
-/* tabs */
-.st-key-tabs{flex-direction:row !important;gap:6px !important;margin:-2px 0 6px;background:#0a1534;border-radius:12px;padding:4px;width:max-content}
-.st-key-tabs button{border:0 !important;background:none !important;color:var(--mu) !important;font:600 13px "Plus Jakarta Sans",sans-serif !important;padding:7px 14px !important;border-radius:9px !important;box-shadow:none !important;min-height:0 !important;height:auto !important}
-.st-key-tabs button p{font:inherit !important;color:inherit !important;margin:0 !important}
-.st-key-tabs button:hover{color:#fff !important}
-.limb{margin-top:22px;display:grid;grid-template-columns:auto 1fr 1fr 1fr;gap:20px;align-items:center;padding:22px}
-.limb .lt{display:flex;gap:12px;align-items:center;font-size:21px;font-weight:700;color:#fff}
-.limb .lp{margin:0;font-size:13.5px;color:#d6e0fa;line-height:1.5;padding-left:16px;border-left:2px solid var(--or)}
-.foot2{margin-top:26px;color:var(--mu);font-size:12px;line-height:1.6;text-align:center}
-.more{text-align:center;margin-top:30px;color:var(--or);font-weight:700}
-.st-key-more{align-items:center;margin-top:18px}
-/* take action */
-.camp{display:grid;grid-template-columns:1.1fr .9fr;gap:50px;align-items:center;padding:7vh 5vw 30px}
-.tag{font:700 12px "Space Mono",monospace;letter-spacing:.3em;color:var(--or);display:inline-block;margin-bottom:20px;padding:7px 14px;border:1px solid #FF8F3F66;border-radius:99px}
-.big{font-size:clamp(44px,6.6vw,92px);line-height:1;margin:0 0 24px;letter-spacing:-.03em;font-weight:800;color:#fff}
-.cp{font-size:clamp(16px,1.4vw,19px);line-height:1.7;color:#c5d2f0;max-width:560px;margin:0 0 30px}
-.cf{position:relative;aspect-ratio:3/4;max-height:560px;border-radius:30px;background:var(--f1) center/cover;border:1px solid var(--line);box-shadow:0 40px 80px -30px #000;justify-self:center;width:100%}
-.cf::before,.cf::after{content:"";position:absolute;width:64px;height:64px;border:5px solid var(--or)}
-.cf::before{top:-14px;left:-14px;border-right:0;border-bottom:0;border-radius:20px 0 0 0}
-.cf::after{bottom:-14px;right:-14px;border-left:0;border-top:0;border-radius:0 0 20px 0}
-.st-key-camp{padding:7vh 5vw 30px}
-.st-key-camp .camp{padding:0}
-.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;padding:30px 5vw 0}
-.fc{padding:28px}.fc b{font-size:clamp(46px,5vw,70px);color:var(--or);line-height:1;display:block;letter-spacing:-.03em}.fc span{color:var(--mu);font-size:14px;line-height:1.55;display:block;margin-top:10px}
-.sec{padding:64px 5vw 0}
-.acts{display:grid;grid-template-columns:repeat(4,1fr);gap:18px}
-.ac{padding:26px;display:flex;flex-direction:column;gap:12px}.ac i{font:700 14px "Space Mono",monospace;font-style:normal;color:var(--or)}.ac b{font-size:20px;color:#fff}.ac .ap{margin:0;color:var(--mu);font-size:14px;line-height:1.6}
-.st-key-close{margin:64px 5vw 0;width:auto !important;border-radius:32px;padding:60px 5vw;text-align:center;background:linear-gradient(135deg,#FF9A4D,#E8661A);color:#1a0c00;align-items:center}
-.close-h{font-size:clamp(30px,4.6vw,60px);line-height:1.05;margin:0 0 14px;letter-spacing:-.03em;font-weight:800;color:#1a0c00}
-.close-p{margin:0 auto 28px;max-width:560px;font-weight:500;line-height:1.6;color:#1a0c00}
-.st-key-prow,.st-key-crow{gap:14px !important}
-.thx{margin:16px 0 0;color:var(--teal);font-weight:600;font-size:14px}
-.foot{padding:34px 5vw 40px;text-align:center;color:var(--mu);font-size:13px;line-height:1.7}
-@media(max-width:1100px){.study{grid-template-columns:1fr;padding:30px 5vw}.sface{display:none}.hero-tx{max-width:100%}.st-key-hero [data-testid="stElementContainer"]{position:static}
-.hero-face{opacity:.35;width:100%}.camp{grid-template-columns:1fr}.cf{max-height:420px;aspect-ratio:4/3}.acts{grid-template-columns:1fr 1fr}.limb{grid-template-columns:1fr}.limb .lp{border-left:0;padding-left:0}}
-@media(max-width:700px){.gfe,.steps,.acts,.facts{grid-template-columns:1fr}.g.w{width:100%}.st:not(:last-child)::after{display:none}.bb{flex-direction:column;align-items:flex-start}.wm b{font-size:21px}.pill{display:none}.st-key-hdr [data-testid="stHorizontalBlock"]{flex-wrap:wrap !important}.st-key-nav_home{margin-left:12px;padding-left:12px;margin-right:12px}.st-key-nav_study,.st-key-nav_demo{margin-right:12px}[class*="st-key-nav_"] button,[class*="st-key-nav_"] button p{font-size:13px !important}.st-key-dwrap [data-testid="stHorizontalBlock"]{flex-wrap:wrap}.st-key-dwrap>[data-testid="stLayoutWrapper"]>[data-testid="stHorizontalBlock"]>[data-testid="stColumn"]{min-width:100% !important}.wm{display:none}.st-key-nav_home{margin-left:6px;padding-left:10px;margin-right:10px}.st-key-nav_study,.st-key-nav_demo{margin-right:10px}[class*="st-key-nav_"] button,[class*="st-key-nav_"] button p{font-size:11.5px !important}.st-key-hdr{padding:10px 4vw}.mk{width:38px;height:38px}}
-.st-key-card_up [data-testid="stHorizontalBlock"]{flex-wrap:nowrap !important;gap:10px !important}.st-key-card_up [data-testid="stColumn"]{min-width:0 !important;flex:1 1 0 !important}
-'''
-st.markdown("<style>" + CSS + "</style>", unsafe_allow_html=True)
+[data-testid="stMainBlockContainer"]{max-width:var(--maxw);padding:0 var(--gutter) 0}
+.stApp p,.stApp li,.stApp span,.stApp div,.stApp a,.stApp button,.stApp label{font-family:var(--sans)}
+.stApp [data-testid="stIconMaterial"]{font-family:"Material Symbols Rounded"!important}
+.stApp a{text-decoration:none}
+body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opacity:.06;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 .6 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url%28%23n%29'/%3E%3C/svg%3E");background-size:180px 180px}
+
+/* ---------- type ---------- */
+.gx h1,.gx h2,.gx h3,.gx h4{color:var(--head);margin:0;font-weight:800;letter-spacing:-.02em;font-family:var(--sans);padding:0}
+.gx h2{font-size:clamp(34px,4.2vw,52px);line-height:1.05}
+.gx h3{font-size:22px;line-height:1.25;font-weight:700;letter-spacing:-.01em}
+.gx p{margin:0}
+.gx{color:var(--body);font-size:16px;line-height:1.6}
+.muted{color:var(--mute)}
+.lede{font-size:18px;color:var(--body);max-width:56ch}
+.sec{padding:64px 0 0}
+.eyebrow{font-family:var(--mono)!important;font-size:18px;color:var(--orange);display:block;margin-bottom:18px}
+.page-in{animation:rise .6s var(--ease) both}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.wrap{max-width:var(--maxw);margin:0 auto;padding:0 var(--gutter)}
+.bleed{margin-left:calc(50% - 50vw);margin-right:calc(50% - 50vw)}
+
+/* ---------- header ---------- */
+.st-key-topbar{border-bottom:1px solid var(--line);padding:18px 0 16px;margin-bottom:0}
+.st-key-ring a{width:96px;height:96px;border-radius:50%;border:2px solid var(--white);display:flex!important;flex-direction:column;align-items:center;justify-content:center;gap:4px;background:transparent!important;padding:0!important}
+.st-key-ring a p,.st-key-ring a span{font-size:18px!important;font-weight:700!important;color:var(--head)!important;line-height:1}
+.st-key-ring a::after{content:"GFE LAB";font-family:var(--mono);font-size:10px;letter-spacing:.3em;color:var(--head)}
+[class*="st-key-nav_"]{position:relative;padding-top:20px;gap:4px}
+[class*="st-key-nav_"]::before{content:"";position:absolute;left:0;top:0;width:44px;height:3px;border-radius:2px;background:rgba(200,214,255,.22)}
+[class*="st-key-nav_"][class*="__on"]::before{background:var(--orange)}
+[class*="st-key-nav_"] a{padding:0!important;background:transparent!important;min-height:0}
+[class*="st-key-nav_"] a p,[class*="st-key-nav_"] a span{font-size:13px!important;font-weight:700!important;letter-spacing:.12em;text-transform:uppercase;color:var(--head)!important}
+.navd{display:block;font-size:14px;line-height:1.4;color:var(--mute)}
+[class*="__on"] .navd{color:var(--body)}
+.st-key-more{align-items:flex-end}
+.st-key-more button{background:transparent!important;border:0!important;box-shadow:none!important;color:var(--mute)!important;font-weight:600;white-space:nowrap;padding:8px 0!important}
+.st-key-more button p{white-space:nowrap}
+.st-key-more button:hover{color:var(--head)!important}
+[data-testid="stPopoverBody"] a{border-radius:10px}
+@media(max-width:640px){
+  .navd{display:none}.st-key-ring a{width:64px;height:64px}.st-key-ring a p,.st-key-ring a span{font-size:13px!important}.st-key-ring a::after{font-size:8px}
+  .st-key-topbar{padding:12px 0}
+  .st-key-topbar [data-testid="stHorizontalBlock"]{row-gap:14px;column-gap:16px!important}
+  .st-key-topbar [data-testid="stColumn"]{min-width:calc(50% - 8px)!important;width:calc(50% - 8px)!important;flex:1 1 calc(50% - 8px)!important;order:2}
+  .st-key-topbar [data-testid="stColumn"]:first-child,.st-key-topbar [data-testid="stColumn"]:last-child{order:1}
+  [class*="st-key-nav_"]{padding-top:12px}
+}
+.st-key-thumbs [data-testid="stHorizontalBlock"],.st-key-demo_examples [data-testid="stHorizontalBlock"]{flex-wrap:nowrap}
+.st-key-thumbs [data-testid="stColumn"],.st-key-demo_examples [data-testid="stColumn"]{min-width:0!important;flex:1 1 0!important}
+
+/* ---------- link buttons (st.page_link) ---------- */
+[class*="st-key-cta_"]{width:auto!important;flex:0 0 auto!important}
+[data-testid="stLayoutWrapper"]:has(> [class*="st-key-cta_"]){flex:0 0 auto!important;width:auto!important}
+[class*="st-key-cta_"] a{display:inline-flex!important;align-items:center;gap:10px;border-radius:999px;padding:13px 26px!important;font-weight:600;transition:background-color .2s var(--ease),transform .2s var(--ease);width:auto}
+[class*="st-key-cta_"] a p,[class*="st-key-cta_"] a span{font-size:15px!important;font-weight:600!important;color:inherit!important}
+[class*="st-key-cta_"] a:active{transform:scale(.98)}
+[class*="st-key-cta_orange"] a{background:var(--orange)!important;color:var(--midnight)!important}
+[class*="st-key-cta_orange"] a:hover{background:#FFB068!important}
+[class*="st-key-cta_royal"] a{background:var(--royal)!important;color:var(--white)!important}
+[class*="st-key-cta_royal"] a:hover{background:var(--bright)!important}
+[class*="st-key-cta_ghost"] a{background:transparent!important;color:var(--head)!important;box-shadow:inset 0 0 0 1px var(--line)}
+[class*="st-key-cta_ghost"] a:hover{background:rgba(200,214,255,.08)!important}
+[class*="st-key-cta_dark"] a{background:var(--midnight)!important;color:var(--white)!important}
+[class*="st-key-cta_dark"] a:hover{background:var(--indigo)!important}
+[class*="st-key-cta_light"] a{background:transparent!important;color:var(--midnight)!important;box-shadow:inset 0 0 0 2px var(--midnight)}
+[class*="st-key-cta_link"] a{padding:0!important;border-radius:0;background:transparent!important;color:var(--orange)!important;border-bottom:1px solid rgba(255,154,61,.4)}
+
+/* ---------- widgets ---------- */
+.stApp button[kind="primary"]{background:var(--orange);color:var(--midnight);border:0;border-radius:999px;padding:12px 28px;font-weight:700}
+.stApp button[kind="primary"]:hover{background:#FFB068;color:var(--midnight)}
+.stApp button[kind="primary"]:disabled{background:var(--indigo);color:var(--mute)}
+.stApp button[kind="secondary"]{background:transparent;color:var(--head);border:0;box-shadow:inset 0 0 0 1px var(--line);border-radius:999px;padding:12px 24px;font-weight:600}
+.stApp button[kind="secondary"]:hover{background:rgba(200,214,255,.08);color:var(--head)}
+[data-testid="stFileUploaderDropzone"]{border:2px dashed var(--orange);border-radius:18px;background:rgba(6,12,38,.4);min-height:150px;padding:24px}
+[data-testid="stFileUploaderDropzoneInstructions"] span{color:var(--head)}
+[data-testid="stWidgetLabel"] p{color:var(--body);font-size:14px}
+
+/* ---------- home hero ---------- */
+.st-key-hero{position:relative;isolation:isolate;overflow:hidden;min-height:min(86vh,780px);justify-content:center;padding:64px 0 48px;margin-left:calc(50% - 50vw);width:100vw!important;min-width:100vw;max-width:none;gap:24px}
+.st-key-hero::before{content:"";position:absolute;inset:-24px;z-index:-2;background:var(--hero-img) 50% 30%/cover no-repeat;filter:blur(9px) brightness(.5) saturate(.85)}
+.st-key-hero::after{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(ellipse at 50% 45%,rgba(0,24,46,0) 45%,rgba(0,24,46,.55) 100%),linear-gradient(180deg,rgba(6,12,38,0) 75%,var(--midnight) 100%)}
+.hero2-row{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:clamp(16px,3vw,44px);padding:0 4vw;width:100%}
+.gx .hl{font-size:clamp(44px,6vw,92px);line-height:.95;letter-spacing:-.035em;font-weight:800;animation:reveal 1.2s var(--ease) both}
+.gx .hl span{display:block}
+.gx .hl-l{justify-self:end;text-align:right;color:var(--orange);animation-delay:.2s}
+.gx .hl-r{justify-self:start;text-align:left;color:var(--coral);animation-delay:.6s}
+@keyframes reveal{from{clip-path:inset(-40% 100% -40% -20%);transform:translateY(8px)}to{clip-path:inset(-40% -20% -40% -20%);transform:none}}
+.lens{position:relative;width:min(30vw,420px);aspect-ratio:1/1;background:rgba(0,24,46,.25);animation:fadeIn .8s var(--ease) .7s both}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+.lens-in{position:absolute;inset:0;overflow:hidden}
+.zoom{position:absolute;inset:0;transform-origin:50% 42%;animation:zoomIn 2.2s var(--ease) .9s both}
+@keyframes zoomIn{from{transform:scale(1)}to{transform:scale(1.6)}}
+.lens-in img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.lens-in .lay{opacity:0;animation:fadeIn .55s var(--ease) both}
+.lens-in .ld{opacity:0;animation:dotsIn .6s var(--ease) 3.1s both}
+@keyframes dotsIn{from{opacity:0}to{opacity:.45}}
+.lens::before{content:"";position:absolute;inset:0;z-index:2;pointer-events:none;opacity:.85;background:linear-gradient(var(--head),var(--head)) left top/18px 2px no-repeat,linear-gradient(var(--head),var(--head)) left top/2px 18px no-repeat,linear-gradient(var(--head),var(--head)) right top/18px 2px no-repeat,linear-gradient(var(--head),var(--head)) right top/2px 18px no-repeat,linear-gradient(var(--head),var(--head)) left bottom/18px 2px no-repeat,linear-gradient(var(--head),var(--head)) left bottom/2px 18px no-repeat,linear-gradient(var(--head),var(--head)) right bottom/18px 2px no-repeat,linear-gradient(var(--head),var(--head)) right bottom/2px 18px no-repeat}
+.lens::after{content:"";position:absolute;left:50%;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;z-index:2;pointer-events:none;opacity:.6;background:linear-gradient(var(--head),var(--head)) center/1px 14px no-repeat,linear-gradient(var(--head),var(--head)) center/14px 1px no-repeat}
+.hero2-foot{display:grid;justify-items:center;gap:14px;padding:0 6vw;text-align:center}
+.hero2-foot .cap{max-width:62ch;font-size:16px;color:var(--body);text-shadow:0 1px 14px rgba(0,24,46,.9)}
+.hero2-foot .key{display:flex;flex-wrap:wrap;justify-content:center;gap:8px 20px;font-family:var(--mono);font-size:12px;color:var(--head);animation:fadeIn .8s var(--ease) 3.2s both}
+.key i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;vertical-align:middle}
+.st-key-hero_actions{justify-content:center;animation:fadeIn .8s var(--ease) 3.3s both}
+@media(max-width:920px){.hero2-row{grid-template-columns:1fr;justify-items:center}.gx .hl-l,.gx .hl-r{justify-self:center;text-align:center}.lens{width:72vw}.gx .hl span{display:inline}}
+
+/* ---------- page header with a face ---------- */
+.phead{position:relative;min-height:420px;display:flex;align-items:center;overflow:hidden;background-image:radial-gradient(rgba(200,214,255,.11) 1px,transparent 1.3px),linear-gradient(180deg,var(--midnight) 0%,#14257A 30%,#060C26 100%);background-size:22px 22px,auto}
+.phead .art{position:absolute;top:0;bottom:0;width:62%;background-repeat:no-repeat;background-size:cover;pointer-events:none;-webkit-mask-image:linear-gradient(90deg,transparent 0%,#000 46%);mask-image:linear-gradient(90deg,transparent 0%,#000 46%)}
+.phead .art::after{content:"";position:absolute;inset:0;background:linear-gradient(160deg,rgba(44,79,224,.38) 0%,rgba(20,37,122,.5) 45%,rgba(6,12,38,.35) 100%)}
+.phead .art::before{content:"";position:absolute;left:0;right:0;bottom:0;height:62%;z-index:1;background:linear-gradient(180deg,rgba(6,12,38,0) 0%,rgba(6,12,38,.45) 50%,var(--midnight) 100%)}
+.phead.study .art{right:0;background-position:right center}
+.phead.about .art{left:0;width:58%;background-position:left center;-webkit-mask-image:linear-gradient(270deg,transparent 0%,#000 46%);mask-image:linear-gradient(270deg,transparent 0%,#000 46%)}
+.phead .wrap{width:100%;position:relative;z-index:1}
+.phead .in{padding:64px 0;max-width:620px}
+.phead.about .in{margin-left:auto}
+.gx .phead h1{font-size:clamp(44px,6vw,84px);line-height:.98;letter-spacing:-.03em}
+.phead h1 em{font-style:normal;color:var(--orange)}
+@media(max-width:920px){.phead .art{width:100%;opacity:.55}}
+
+/* ---------- panels and cards ---------- */
+.panel{background:var(--paper);color:var(--ink);border-radius:28px;padding:40px 48px;background-image:repeating-linear-gradient(135deg,rgba(11,22,70,.035) 0 1px,transparent 1px 14px)}
+.gx .panel h2,.gx .panel h3{color:var(--ink)}
+.panel p{color:#2A3560}
+.panel .eyebrow{color:#B5501B}
+.four{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-top:40px}
+.four>div{background:var(--deep);border-radius:18px;padding:22px}
+.gx .four h3{font-size:18px;margin-bottom:6px}
+.four p{font-size:14px;color:var(--mute)}
+.list-stat{display:grid;grid-template-columns:repeat(4,1fr);margin-top:44px;border-top:1px solid rgba(14,22,70,.14)}
+.list-stat>div{padding:26px 24px 0 0}
+.list-stat>div+div{padding-left:24px;border-left:1px solid rgba(14,22,70,.14)}
+.list-stat b{display:block;font-size:44px;font-weight:800;color:var(--ink);line-height:1;letter-spacing:-.02em}
+.list-stat span{display:block;margin-top:10px;font-size:14px;color:#2A3560}
+.two-white{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:40px}
+.two-white>div{background:var(--paper2);border-radius:20px;padding:28px}
+.gx .two-white h3{color:var(--ink);margin-bottom:14px;font-size:20px}
+.two-white ul{margin:0;padding-left:18px;color:#2A3560;font-size:15px}
+.two-white li{margin-bottom:8px;color:#2A3560}
+.f1{display:grid;gap:12px;margin-top:20px}
+.f1 .r{display:grid;grid-template-columns:160px 1fr 56px;gap:14px;align-items:center;font-size:15px;color:#2A3560}
+.f1 .t{position:relative;display:block;height:12px;border-radius:99px;background:rgba(14,22,70,.12)}
+.f1 .m{position:absolute;left:0;top:0;bottom:0;border-radius:99px;background:var(--royal);display:block;transform-origin:left center;animation:grow .7s var(--ease) both}
+.f1 .l{position:absolute;top:-5px;bottom:-5px;width:2px;background:var(--ink);display:block}
+.f1 .v{text-align:right;font-variant-numeric:tabular-nums;font-weight:700;color:var(--ink)}
+.f1-key{font-size:14px;color:#2A3560;margin-top:8px}
+.f1-key .k1,.f1-key .k2{display:inline-block;width:14px;height:8px;border-radius:99px;vertical-align:middle;margin-right:6px}
+.f1-key .k1{background:var(--royal)}
+.f1-key .k2{background:var(--ink);width:3px;height:14px;margin-left:16px;border-radius:0}
+@keyframes grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+
+/* ---------- study: expressions ---------- */
+.st-key-darkband{margin-left:calc(50% - 50vw);width:100vw!important;min-width:100vw;max-width:none;padding:64px var(--edge);margin-top:56px;background-image:radial-gradient(rgba(200,214,255,.11) 1px,transparent 1.3px),linear-gradient(180deg,var(--midnight) 0%,#14257A 30%,#060C26 100%);background-size:22px 22px,auto}
+.st-key-exp_card{background:var(--paper2);border-radius:26px;padding:36px 40px;box-shadow:inset 0 1px 0 rgba(200,214,255,.25)}
+.cx-top{display:grid;grid-template-columns:1fr 240px;gap:24px;align-items:start}
+.count{font-family:var(--mono)!important;font-size:13px;color:#B5501B}
+.gx .card-name{font-size:clamp(34px,4vw,52px);line-height:1;color:var(--ink);margin-top:14px;letter-spacing:-.03em}
+.def{font-size:20px;color:#2A3560;margin-top:16px;max-width:30ch}
+.face-stage{margin:0;aspect-ratio:1/1}
+.face-stage img{width:100%;height:100%;object-fit:contain;mix-blend-mode:multiply;opacity:.9}
+.where{font-size:14px;color:#2A3560;margin-top:16px}
+.br-list{display:grid;gap:8px;margin-top:14px;max-width:560px}
+.br{display:grid;grid-template-columns:120px 1fr 44px;gap:12px;align-items:center;font-size:13px;color:#2A3560}
+.br i{display:block;height:8px;background:rgba(11,22,70,.12);border-radius:4px;overflow:hidden}
+.br b{display:block;height:100%;background:#14257A;border-radius:4px;transform-origin:left center;animation:grow .7s var(--ease) both}
+.br.top b{background:#B5501B}
+.br.top span{color:var(--ink);font-weight:700}
+.br em{font-style:normal;font-family:var(--mono);font-size:12px;text-align:right;color:#2A3560}
+.fr{font-size:14px;color:#4B5680;margin-top:16px}
+.st-key-exp_card button[kind="secondary"]{color:var(--ink);box-shadow:inset 0 0 0 1px rgba(14,22,70,.25)}
+.st-key-exp_card button[kind="secondary"]:hover{background:var(--paper);color:var(--ink)}
+[class*="st-key-thumb_"] button{width:100%;justify-content:flex-start;text-align:left;background:var(--deep)!important;color:var(--body)!important;border-radius:14px!important;padding:14px 12px!important;box-shadow:none!important;border:1px solid transparent!important;min-height:72px;flex-direction:column;align-items:flex-start}
+[class*="st-key-thumb_"] button:hover{background:var(--indigo)!important}
+[class*="st-key-thumb_"][class*="__on"] button{background:var(--indigo)!important;color:var(--head)!important;border-color:var(--orange)!important}
+[class*="st-key-thumb_"] button p{font-size:14px;text-align:left}
+.all-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.all-grid div{background:var(--indigo);border-radius:14px;padding:16px}
+.all-grid b{display:block;color:var(--head)}
+.all-grid span{font-size:14px}
+@media(max-width:920px){.cx-top{grid-template-columns:1fr}.all-grid{grid-template-columns:1fr 1fr}}
+
+/* ---------- explore the face ---------- */
+.face-banner{margin:40px 0 0}
+.fb-frame{position:relative;border-radius:24px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--line)}
+.fb-frame img{display:block;width:100%;height:auto;max-height:440px;object-fit:cover}
+.fb-frame::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(180deg,rgba(6,12,38,0) 60%,rgba(6,12,38,.7) 100%)}
+.fb-tag{position:absolute;left:32px;bottom:26px;z-index:2;font-family:var(--mono)!important;font-size:14px;color:var(--head)}
+.fb-facts{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-top:22px}
+.fb-facts div{border-top:1px solid var(--line);padding-top:14px;font-size:15px;color:var(--mute)}
+.fb-facts b{display:block;font-family:var(--mono);font-size:26px;font-weight:500;color:var(--head);margin-bottom:4px}
+.stage{position:relative;aspect-ratio:900/611;border-radius:22px;overflow:hidden;background:var(--deep);box-shadow:inset 0 0 0 1px var(--line)}
+.stage img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transition:opacity .35s var(--ease),filter .35s var(--ease)}
+.stage .dots{opacity:.9}
+.stage.focus .base{filter:brightness(.38) saturate(.5)}
+.stage.focus .lay{opacity:.1}
+.stage.focus .lay.on{opacity:1}
+.stage.focus .dots{opacity:.12}
+.detail{margin-top:20px;background:var(--deep);border-radius:22px;padding:30px}
+.gx .detail h3{font-size:34px;line-height:1.1}
+.detail p{margin-top:12px}
+.detail .note2{margin-top:16px;font-size:14px;color:var(--mute)}
+.feat{background:var(--deep);border-radius:22px;padding:30px;margin-top:18px}
+.feat .rb .t{background:var(--indigo)}
+.feat .rb .v{color:var(--head)}
+.feat .rb.dim{opacity:.3}
+.feat p{font-size:14px;color:var(--mute);margin-top:18px}
+.st-key-face_region [data-testid="stButtonGroup"] button{border-radius:999px;font-weight:600}
+
+/* ---------- how it works ---------- */
+.steps{display:grid;grid-template-columns:repeat(5,1fr);gap:16px;margin-top:48px;position:relative}
+.steps::before{content:"";position:absolute;left:24px;right:24px;top:22px;height:1px;background:var(--line)}
+.step{position:relative;background:var(--deep);border-radius:20px;padding:22px 18px 24px}
+.step .n{width:44px;height:44px;border-radius:50%;background:var(--royal);color:var(--white);display:grid;place-items:center;font-weight:800;font-size:16px;position:relative;z-index:1}
+.gx .step h3{font-size:18px;margin:20px 0 8px}
+.step p{font-size:14px;color:var(--mute)}
+.model-card{margin-top:56px;background:var(--paper);color:var(--ink);border-radius:26px;padding:40px 44px}
+.gx .model-card h3{color:var(--ink);font-size:28px}
+.mtable{width:100%;border-collapse:collapse;margin-top:14px;font-size:15px}
+.mtable td{padding:14px 0;border:0;border-bottom:1px solid rgba(14,22,70,.14);vertical-align:top;background:transparent}
+.mtable td:first-child{width:170px;font-weight:700;color:var(--ink)}
+.mtable td:last-child{color:#2A3560}
+.note-bar{border-left:4px solid var(--orange);padding:6px 0 6px 18px;margin-top:26px;color:var(--ink);font-weight:600}
+
+/* ---------- demo ---------- */
+.tracker{display:flex;gap:10px;margin-top:36px;flex-wrap:wrap}
+.tracker span{display:inline-flex;align-items:center;gap:10px;padding:10px 18px;border-radius:999px;background:var(--indigo);color:var(--mute);font-size:14px;font-weight:600;transition:background-color .3s var(--ease),color .3s var(--ease)}
+.tracker span b{width:24px;height:24px;border-radius:50%;background:rgba(200,214,255,.14);display:grid;place-items:center;font-size:12px;color:var(--head)}
+.tracker span.done{background:var(--royal);color:var(--white)}
+.tracker span.done b{background:rgba(255,255,255,.2);color:var(--white)}
+.tracker span.now{background:var(--orange);color:var(--midnight)}
+.tracker span.now b{background:rgba(6,12,38,.15);color:var(--midnight)}
+.st-key-demo_left{background:var(--deep);border-radius:24px;padding:28px}
+.st-key-demo_right{background:var(--indigo);border-radius:24px;padding:28px;min-height:520px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chips span{font-size:13px;padding:6px 12px;border-radius:999px;background:var(--indigo);color:var(--body)}
+.compare{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.cmp{margin:0;border-radius:14px;overflow:hidden;background:var(--indigo);box-shadow:inset 0 0 0 1px var(--line);opacity:.55;transition:opacity .25s var(--ease)}
+.cmp img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover}
+.cmp figcaption{padding:8px 12px;font-size:13px;font-weight:600;color:var(--mute)}
+.cmp.on{opacity:1;box-shadow:inset 0 0 0 2px var(--orange)}
+.cmp.on figcaption{color:var(--head)}
+.ex-cap{font-size:12px;color:var(--mute);line-height:1.35;margin-top:4px}
+.hint{font-size:14px;color:var(--mute)}
+.msg{font-size:15px;color:var(--head)}
+.msg.err{color:#FFB3BC}
+.result-head{font-family:var(--mono)!important;font-size:12px;color:var(--orange)}
+.pred{font-size:clamp(40px,4.6vw,60px);line-height:1;font-weight:800;color:var(--head);margin-top:12px;letter-spacing:-.03em}
+.pred-sub{font-size:14px;color:var(--mute);margin-top:10px}
+.res-img{margin-top:20px;border-radius:16px;overflow:hidden;background:var(--deep)}
+.res-img img{display:block;width:100%;height:auto;max-height:520px;object-fit:contain}
+.result-bars{display:grid;gap:9px;margin-top:20px}
+.rb{display:grid;grid-template-columns:130px 1fr 58px;gap:12px;align-items:center;font-size:14px;color:var(--body)}
+.rb .t{display:block;height:8px;border-radius:99px;background:rgba(6,12,38,.35);overflow:hidden}
+.rb .f{display:block;height:100%;border-radius:99px;transform-origin:left center;animation:grow .7s var(--ease) both}
+.rb .v{text-align:right;font-variant-numeric:tabular-nums}
+.rb.top{color:var(--head);font-weight:700}
+.regions-result{margin-top:20px;border-top:1px solid var(--line);padding-top:16px}
+.gx .regions-result h4{margin:0 0 4px;font-size:14px;font-weight:700}
+.regions-result p{font-size:12px;color:var(--mute);margin-top:8px}
+.empty{display:grid;gap:10px;margin-top:60px;justify-items:start}
+.gx .empty h3{font-size:26px}
+.ldots{display:flex;gap:8px;margin-top:14px}
+.ldots i{width:9px;height:9px;border-radius:50%;background:var(--mute);animation:blink 1.4s infinite both}
+.ldots i:nth-child(2){animation-delay:.2s}.ldots i:nth-child(3){animation-delay:.4s}
+@keyframes blink{0%,80%,100%{opacity:.3}40%{opacity:1}}
+.foot-note{margin-top:22px;font-size:14px;color:var(--mute)}
+
+/* ---------- take action ---------- */
+.faceCard{position:relative;border-radius:26px;overflow:hidden;background:var(--deep)}
+.faceCard img{display:block;width:100%;height:100%;object-fit:cover;object-position:20% 50%;min-height:300px;max-height:420px}
+.faceCard::after{content:"";position:absolute;right:0;top:0;width:76px;height:76px;background:var(--orange);border-bottom-left-radius:28px}
+.help{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:44px}
+.help>div{background:var(--deep);border-radius:20px;padding:26px}
+.help .mono{font-family:var(--mono)!important;font-size:12px;color:var(--orange)}
+.gx .help h3{margin:12px 0 8px;font-size:20px}
+.help p{font-size:15px;color:var(--mute)}
+.learn{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:8px}
+.learn a{display:block;background:var(--paper2);color:var(--ink)!important;border-radius:20px;padding:26px;transition:background-color .2s var(--ease)}
+.learn a:hover{background:var(--paper)}
+.learn b{display:block;font-size:18px;margin-bottom:8px;color:var(--ink)}
+.learn span{font-size:14px;color:#2A3560}
+.st-key-band{margin-top:64px;background:var(--orange);border-radius:28px;padding:48px}
+.gx .band h2{color:var(--midnight);font-size:clamp(34px,4.6vw,56px)}
+.band p{margin-top:14px;font-size:17px;max-width:56ch;color:#2A1A08}
+.st-key-action_row button[kind="secondary"],.st-key-action_row [data-testid="stPopover"] button{background:transparent;color:var(--head);border:0;box-shadow:inset 0 0 0 1px var(--line);border-radius:999px}
+
+/* ---------- about ---------- */
+.team{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:44px}
+.team>div{background:var(--deep);border-radius:20px;padding:26px}
+.member .photo{width:112px;aspect-ratio:1/1;border-radius:16px;border:1.5px dashed rgba(200,214,255,.3);background:var(--indigo);display:grid;place-items:center;font-family:var(--mono);font-size:13px;color:var(--mute);margin-bottom:22px}
+.meta{margin:0}
+.meta>div{display:grid;grid-template-columns:64px 1fr;gap:12px;padding:12px 0;border-top:1px solid var(--line)}
+.meta dt{font-family:var(--mono)!important;font-size:13px;color:var(--orange);padding-top:2px}
+.meta dd{margin:0;font-size:15px;color:var(--mute)}
+.about-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}
+.about-grid>div{background:var(--deep);border-radius:20px;padding:28px}
+.gx .about-grid h3{font-size:20px;margin-bottom:10px}
+.about-grid p{font-size:15px;color:var(--body)}
+.about-grid a{color:var(--orange)}
+
+/* ---------- footer ---------- */
+.foot{margin-top:64px;border-top:1px solid var(--line);padding:28px 0 40px;font-size:14px;color:var(--mute);display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}
+
+@media(max-width:920px){
+  :root{--gutter:1.1rem}
+  .four{grid-template-columns:1fr 1fr}.list-stat{grid-template-columns:1fr 1fr}.list-stat>div+div{padding-left:0;border-left:0}
+  .steps{grid-template-columns:1fr}.steps::before{display:none}
+  .help,.about-grid,.two-white,.learn,.team,.fb-facts{grid-template-columns:1fr}
+  .panel,.model-card{padding:32px 24px}.st-key-band{padding:32px 24px}
+  .rb,.f1 .r{grid-template-columns:100px 1fr 52px}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important}
+  .zoom{transform:scale(1.6)}.lens-in .lay{opacity:1}.lens-in .ld{opacity:.45}.gx .hl{clip-path:none}
+  body::after{display:none}
+}
+</style>
+"""
 
 
-def md(s):
-    st.markdown(h(s), unsafe_allow_html=True)
+def gx(markup: str) -> None:
+    """Draw a block of design HTML (sanitized by Streamlit; no scripts)."""
+    st.html(f'<div class="gx">{markup}</div>')
 
 
-def face_vars(f1=False, f2=False):
-    v = ""
-    if f1:
-        v += f"--f1:url({data_uri('assets/design_f1.jpg')});"
-    if f2:
-        v += f"--f2:url({data_uri('assets/design_f2.jpg')});"
-    if v:
-        st.markdown("<style>:root{" + v + "}</style>", unsafe_allow_html=True)
-
-
-# ================================================================ small pieces
-CK = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="#2DD4BF"/><path d="M6.5 12.5l3.8 3.8 7.2-8" fill="none" stroke="#062a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-LOGO = ('<div class="lx logo"><svg class="mk" viewBox="0 0 48 48"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5B87F7"/><stop offset="1" stop-color="#2447A8"/></linearGradient></defs>'
-        '<rect width="48" height="48" rx="14" fill="url(#lg)"/><g fill="none" stroke-linecap="round" stroke-width="3.4"><path d="M10 17Q15 10 20 16" stroke="#FF8F3F"/><path d="M28 16Q33 10 38 17" stroke="#FF8F3F"/><path d="M16 32Q24 38 32 32" stroke="#fff"/></g>'
-        '<circle cx="17" cy="25" r="2.8" fill="#fff"/><circle cx="31" cy="25" r="2.8" fill="#fff"/></svg><span class="wm"><b>Libras</b><small>GFE LAB</small></span></div>')
-PILL = ('<div class="lx pill"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3"/><path d="M7.5 15h9"/></svg>Research Demo</div>')
-UP_ICON = '<svg viewBox="0 0 48 48"><path d="M14 34a8 8 0 0 1-1-16 11 11 0 0 1 21-2 9 9 0 0 1 1 18"/><path d="M24 40V24M18 29l6-6 6 6"/></svg>'
-FOOT = ('<div class="lx foot">Libras GFE Lab &middot; Research demo &middot; Photos are not saved<br>'
-        'Demo only, 2D only. Results may be inaccurate. The system analyzes grammatical facial expressions, not emotions, and it is not a Libras interpreter. '
-        'Built on landmark data from two Libras signers (Freitas et al., 2014).</div>')
-
-PAGES = ("home", "study", "demo", "act")
-
-
-def go_page(p):
-    st.session_state.page = p
-    st.rerun()
-
-
-def header():
-    with st.container(key="hdr"):
-        c = st.columns([1, 1, 1, 1, 1, 1, 1])
-        with c[0]:
-            md(LOGO)
-        for col, key, label in ((c[1], "home", "Home"), (c[2], "study", "The Study"), (c[3], "demo", "Demo"), (c[4], "act", "Take Action")):
-            with col:
-                if st.button(label, key="nav_" + key):
-                    go_page(key)
-        with c[6]:
-            md(PILL)
-    st.markdown("<style>.st-key-nav_" + st.session_state.page + " button{color:#fff !important;border-bottom-color:#FF8F3F !important;}</style>",
-                unsafe_allow_html=True)
-
-
-# ================================================================ model helpers
-def expr_zones(name):
-    if not isinstance(PER_EXPR, dict):
-        return None
-    d = PER_EXPR.get(name)
-    if not isinstance(d, dict) or set(d) != set(ZALL["overall"]):
-        return None
-    if not all(isinstance(v, (int, float)) for v in d.values()):
-        return None
-    s = float(sum(d.values())) or 1.0
-    return {k: float(v) / s for k, v in d.items()}
-
-
-def show_scores(img, use_clahe=False):
-    pts = cv_pipeline.get_points(img, use_clahe=use_clahe)
-    if pts is None:
-        return None
-    v = cv_pipeline.get_vector(pts)
-    if v is None or not np.isfinite(v).all():
-        return None
-    raw = inference.scores_for_normalized(v[0])
-    z = (raw - raw.mean()) / (raw.std() + 1e-9)
-    bars = np.exp(z - z.max())
-    bars = bars / bars.sum()
-    order = np.argsort(raw)[::-1]
-    names = inference._names
-    ranked = [(names[i], float(bars[i])) for i in order]
-    return ranked, float(raw[order[0]] - raw[order[1]]), raw
-
-
-def rgb_css(c):
-    return f"rgb({c[0]},{c[1]},{c[2]})"
-
-
-def bars_html(rows, empty_names=None):
-    """rows: list of (label, width 0-100, value text, colour or None, is_top)."""
-    if rows is None:
-        rows_h = "".join(f'<div class="bar"><span>{esc(n)}</span><s></s><em>–</em></div>' for n in empty_names)
-    else:
-        rows_h = "".join(
-            f'<div class="bar{" top" if top else ""}"><span>{esc(n)}</span><s><u style="width:{w:.0f}%' + (f';background:{c}' if c else '') + f'"></u></s><em>{esc(v)}</em></div>'
-            for n, w, v, c, top in rows)
-    return f'<div class="lx bars">{rows_h}</div>'
-
-
-def zone_rows(zw):
-    col = overlay_view._rank_colours(zw)
-    top = max(zw.values())
-    items = sorted(zw.items(), key=lambda kv: -kv[1])
-    return [(z.replace("_", " ").capitalize(), 100 * v / top, f"{100*v:.0f}%", rgb_css(col[z]), i == 0) for i, (z, v) in enumerate(items)]
-
-
-def analyze(img, use_clahe):
-    hh, ww = img.shape[:2]
-    k = MAX_SIDE / max(hh, ww)
-    if k < 1:
-        img = cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
-    seen = cv_pipeline.enhance(img) if use_clahe else None
-    ann, msg, scores, zw = inference.predict_gfe(img, use_clahe=bool(use_clahe))
-    if not scores:
-        return {"ok": False, "ann": ann, "seen": seen, "orig": img, "msg": msg}
-    ranked, margin, raw = show_scores(img, use_clahe=bool(use_clahe))
-    rawd = {n: float(r) for n, r in zip(inference._names, raw)}
-    top_name = ranked[0][0]
-    notes = []
-    if use_clahe:
-        p0 = cv_pipeline.get_points(img)
-        p1 = cv_pipeline.get_points(img, use_clahe=True)
-        if p0 is None and p1 is not None:
-            notes.append("The contrast fix helped: a face was found only with it.")
-        elif p0 is not None and p1 is not None:
-            shift = 100 * float(np.linalg.norm(p0 - p1, axis=1).mean()) / float(np.ptp(p0[:, 0]))
-            notes.append(f"Contrast fix applied: landmarks moved {shift:.1f}% of the face width." + (" Small change." if shift < 1 else ""))
-    top = max(b for _, b in ranked)
-    rank_rows = [(nice(n), 100 * b / top, f"{rawd[n]:.1f}", None, i == 0) for i, (n, b) in enumerate(ranked)]
-    ez = expr_zones(top_name)
-    return {"ok": True, "ann": ann, "seen": seen, "orig": img, "top_name": top_name, "top": nice(top_name),
-            "notes": notes, "rank": rank_rows,
-            "zexpr": zone_rows(ez) if ez else None, "zall": zone_rows({k_: float(v_) for k_, v_ in zw.items()})}
-
-
-def load_uploaded(f):
-    im = ImageOps.exif_transpose(Image.open(f)).convert("RGB")   # phone photos: respect rotation
-    return np.array(im)
-
-
-def load_path(p):
-    return cv2.cvtColor(cv2.imread(p), cv2.COLOR_BGR2RGB)
-
-
-# ================================================================ state
-st.session_state.setdefault("page", "home")
-st.session_state.setdefault("example", None)
-st.session_state.setdefault("result", None)
-st.session_state.setdefault("clahe", False)
-st.session_state.setdefault("cam_on", False)
-st.session_state.setdefault("view", "o")
-st.session_state.setdefault("pledged", False)
-st.session_state.setdefault("share", False)
-
-EX_DIR = BASE + "/examples"
-EXAMPLES = [os.path.join(EX_DIR, f) for f in ("01_whq.jpg", "04_cond.jpg", "07_ynq.jpg")
-            if os.path.exists(os.path.join(EX_DIR, f))]
-
-header()
-page = st.session_state.page
-
-# ================================================================ HOME
-if page == "home":
-    face_vars(f1=True)
+# ---------------------------------------------------------------- pages
+def page_home() -> None:
+    zw = load_zone_weights()
+    ranks = rank_colours(zw["overall"])
+    base = asset_uri("hero_face.jpg")
+    st.html(f"<style>.st-key-hero{{--hero-img:url('{base}')}}</style>")
+    delays = {"eyebrows": 1.9, "eyes": 2.15, "nose": 2.4, "mouth": 2.65, "face_contour": 2.9}
+    layers = "".join(f'<img class="lay" alt="" src="{layer_uri(z, ranks[z])}" style="animation-delay:{d}s">'
+                     for z, d in delays.items())
+    order = sorted(zw["overall"], key=zw["overall"].get, reverse=True)
+    key = "".join(f'<span><i style="background:{hexrgb(ranks[z])}"></i>{E(ZONE_NAME[z])}</span>' for z in order)
     with st.container(key="hero"):
-        md('<div class="lx hero-face"></div><div class="lx hero-tx"><div class="h1">The <span class="a">Language</span><br>Beyond <span class="b">Words</span></div>'
-           '<div class="lead">Your face carries grammar: in the Libras dataset, these are classified as Grammatical Facial Expressions (GFE). '
-           'This demo reads a face photo and shows which regions of the face a model relies on.</div></div>')
-        if st.button("EXPLORE  →", key="bl_explore"):
-            go_page("study")
-    md('<div class="lx panel"><div class="ph">Discover how facial expressions shape meaning in Libras</div>'
-       '<div class="stats"><div><b>9</b><span>expressions</span></div><div><b>100</b><span>facial landmarks</span></div><div><b>0</b><span>photos saved</span></div></div></div>')
-    md(FOOT)
+        gx(f"""
+<div class="hero2-row">
+  <h1 class="hl hl-l"><span>The</span> <span>Language</span></h1>
+  <div class="lens" aria-hidden="true"><div class="lens-in"><div class="zoom">
+    <img class="lb" alt="" src="{base}">{layers}<img class="ld" alt="" src="{asset_uri('layer_dots.png')}">
+  </div></div></div>
+  <h1 class="hl hl-r"><span>Beyond</span> <span>Words</span></h1>
+</div>
+<div class="hero2-foot">
+  <p class="cap">Your face carries grammar: in the Libras dataset, these are classified as Grammatical Facial
+  Expressions (GFE). This demo reads a face photo and shows which regions of the face the model relies on.</p>
+  <p class="key" aria-label="Regions, most important first">{key}</p>
+</div>""")
+        with st.container(key="hero_actions", horizontal=True, horizontal_alignment="center"):
+            cta("study", "Explore →", "orange", "home_explore")
+            cta("demo", "Try the demo", "ghost", "home_demo")
 
-# ================================================================ THE STUDY
-elif page == "study":
-    face_vars(f2=True)
-    cards = ""
-    for i, (key, (name, text, short)) in enumerate(EXPRESSIONS.items(), 1):
-        cards += f'<div class="card g{" w" if i == 9 else ""}"><i>{i:02d}</i><div><b>{esc(name)}</b><span>{esc(short)}</span></div></div>'
-    steps = (f'<div class="card st">{UP_ICON}<b>Upload a Photo</b><span>Provide a clear, front-facing photo</span></div>'
-             '<div class="card st"><svg viewBox="0 0 48 48"><path d="M5 15V8h7M36 8h7v7M43 33v7h-7M12 40H5v-7"/><circle cx="18" cy="21" r="1.6" fill="#fff"/><circle cx="30" cy="21" r="1.6" fill="#fff"/><path d="M17 29q7 6 14 0"/></svg><b>Detect Landmarks</b><span>Mapping 100 facial landmarks</span></div>'
-             '<div class="card st"><svg viewBox="0 0 48 48"><path d="M7 41h36M12 41V28h6v13M21 41V18h6v23M30 41V7h6v34"/></svg><b>Classify &amp; Analyze</b><span>See the results and which regions matter</span></div>')
-    items = ["Face the camera", "Use even lighting", "Keep the entire head visible", "Avoid heavy shadows or masks",
-             "Upload a JPG or PNG image", "Only upload photos with consent"]
-    ck = "".join(f"<div>{CK}{t}</div>" for t in items)
-    md(f'''<div class="lx study"><div class="sface"></div>
-      <div><div class="t">The Expressions</div><div class="gfe">{cards}</div></div>
-      <div><div class="t">How It Works</div><div class="steps">{steps}</div>
-      <div class="t">Before You Begin</div>
-      <div class="bb"><div class="ck">{ck}</div>
-      <svg viewBox="0 0 140 140"><path d="M10 38V10h28M102 10h28v28M130 102v28h-28M38 130H10v-28"/><path d="M45 62c0-22 12-34 25-34s25 12 25 34c0 14-6 26-25 34-19-8-25-20-25-34z" stroke-width="3"/><path d="M52 66l14 14 26-30" stroke="#2DD4BF" stroke-width="5"/></svg></div>
-      <div class="card priv"><svg viewBox="0 0 40 44" fill="none" stroke="#FF8F3F" stroke-width="3.5" stroke-linecap="round"><rect x="6" y="19" width="28" height="22" rx="5" fill="#FF8F3F"/><path d="M12 19v-6a8 8 0 0 1 16 0v6"/><circle cx="20" cy="30" r="2.6" fill="#1a0c00" stroke="none"/></svg>
-      <div><b>Your Privacy Matters</b><span>Photos are not saved. This demo is for research purposes only.</span></div></div></div></div>''')
-    with st.container(key="cta"):
-        if st.button("I’m ready — Try the Demo →", key="or_ready"):
-            go_page("demo")
-    md(FOOT)
 
-# ================================================================ DEMO
-elif page == "demo":
-    r = st.session_state.result
-    with st.container(key="dwrap"):
-        # --- source (needed for the step pills)
-        up = cam = None
-        source = None
-        # header (pills filled after we know the state; computed below via placeholder)
-        head = st.empty()
-        c1, c2, c3 = st.columns([340, 700, 380])
+def page_study() -> None:
+    zw = load_zone_weights()
+    gx(f"""
+<div class="phead study bleed page-in"><div class="art" aria-hidden="true" style="background-image:url('{asset_uri('study_header.jpg')}')"></div>
+<div class="wrap"><div class="in"><span class="eyebrow">The Study</span><h1>Which Facial <em>Regions Matter?</em></h1></div></div></div>
+<div class="sec">
+  <span class="eyebrow">Overview</span>
+  <h2>In Libras, the face marks grammar.</h2>
+  <p class="lede" style="margin-top:20px">This study asks which parts of the face a model needs to tell nine
+  grammatical facial expressions apart.</p>
+  <div class="four">
+    <div><h3>Classify</h3><p>Predict one of nine expressions from one frame.</p></div>
+    <div><h3>Compare</h3><p>Set the MLP against a simple baseline.</p></div>
+    <div><h3>Explain</h3><p>Show which face regions the model relies on.</p></div>
+    <div><h3>Deploy</h3><p>Run the same model in a public web demo.</p></div>
+  </div>
+</div>
+<div class="panel" style="margin-top:64px">
+  <span class="eyebrow">Dataset</span>
+  <h2>Two signers, one dataset.</h2>
+  <div class="list-stat">
+    <div><b>2</b><span>signers</span></div><div><b>9</b><span>expression categories</span></div>
+    <div><b>27,936</b><span>frames in total</span></div><div><b>100</b><span>face points per frame</span></div>
+  </div>
+  <p style="margin-top:28px;max-width:70ch">Each frame lists 100 points with an x and y position. Depth is
+  dropped. 9,877 frames show an expression in progress, and those are the frames the model learns from.</p>
+</div>""")
 
-        with c1:
-            with st.container(key="card_up"):
-                md('<div class="lx h4"><em>01</em>Upload</div>')
-                up = st.file_uploader("Drag and drop a photo here", type=["jpg", "jpeg", "png"])
-                if st.button("Use Camera" if not st.session_state.cam_on else "Close Camera", key="or_sm_camera"):
-                    st.session_state.cam_on = not st.session_state.cam_on
-                    st.rerun()
-                cam = st.camera_input("Camera", label_visibility="collapsed") if st.session_state.cam_on else None
-                if EXAMPLES:
-                    st.caption("Or try an example (frames from the public dataset)")
-                    cols = st.columns(len(EXAMPLES))
-                    for cc, p in zip(cols, EXAMPLES):
-                        with cc:
-                            st.image(p, width="stretch")
-                            if st.button("Use", key="gh_sm_ex_" + os.path.basename(p)):
-                                st.session_state.example = p
-                                st.session_state.result = None
-                                st.rerun()
-                if cam is not None:
-                    source, label = ("upload", cam), "your camera photo"
-                elif up is not None:
-                    source, label = ("upload", up), "your uploaded photo"
-                elif st.session_state.example:
-                    source, label = ("example", st.session_state.example), "an example photo"
-                tips = ["Face the camera, even lighting", "Keep the entire head visible", "Avoid heavy shadows or masks", "Improve contrast (CLAHE), experimental"]
-                md('<div class="lx tips"><div class="th"><svg width="18" height="18" viewBox="0 0 24 24" fill="#FF8F3F"><path d="M12 2a7 7 0 0 0-4 12.7V18h8v-3.3A7 7 0 0 0 12 2zM9 20h6v2H9z"/></svg>Photo Tips</div><div class="ck">'
-                   + "".join(f"<div>{CK}{t}</div>" for t in tips) + "</div></div>")
-                b1, b2 = st.columns(2)
-                with b1:
-                    ckey = ("on_" if st.session_state.clahe else "") + "gh_sm_clahe"
-                    if st.button("CLAHE ✓" if st.session_state.clahe else "CLAHE", key=ckey):
-                        st.session_state.clahe = not st.session_state.clahe
-                        st.rerun()
-                with b2:
-                    go = st.button("Classify", key="or_sm_classify", disabled=source is None)
-                if source is None:
-                    st.caption("Choose a photo first.")
-                if go and source:
-                    img = load_uploaded(source[1]) if source[0] == "upload" else load_path(source[1])
-                    with st.spinner("Analyzing..."):
-                        st.session_state.result = analyze(img, st.session_state.clahe)
-                    st.session_state.view = "o"
-                    st.rerun()
+    # ---- nine expressions (carousel)
+    ss = st.session_state
+    ss.setdefault("exp_idx", 0)
 
-        r = st.session_state.result
-        n = 4 if (r and r["ok"]) else (1 if source else 0)
-        names = ["Upload", "Detect", "Classify", "Analyze"]
-        pills = "".join(f'<div class="{"done" if i < n else "on" if i == n else ""}"><i>{i+1}</i>{t}</div>' for i, t in enumerate(names))
-        head.markdown(h(f'<div class="lx dh"><div><div class="dt">Try the Demo</div><div class="dp">Upload a front-facing photo to see how the model reads the face. Photos are never saved.</div></div>'
-                        f'<div class="stp">{pills}</div></div>'), unsafe_allow_html=True)
+    def step(d):
+        ss.exp_idx = (ss.exp_idx + d) % len(EXPRESSIONS)
 
-        with c2:
-            with st.container(key="card_lm"):
-                md('<div class="lx h4"><em>02</em>Facial Landmark Detection</div>')
-                if st.session_state.clahe:
-                    with st.container(key="tabs", horizontal=True):
-                        if st.button("Original", key="tab_o"):
-                            st.session_state.view = "o"
-                            st.rerun()
-                        if st.button("CLAHE", key="tab_c"):
-                            st.session_state.view = "c"
-                            st.rerun()
-                    st.markdown("<style>.st-key-tab_" + st.session_state.view + " button{background:#1f3472 !important;color:#fff !important;}</style>", unsafe_allow_html=True)
-                view = st.session_state.view if st.session_state.clahe else "o"
-                with st.container(key="view"):
-                    if view == "c":
-                        if r and r.get("seen") is not None:
-                            a, b = st.columns(2)
-                            a.image(r["orig"], caption="Original", width="stretch")
-                            b.image(r["seen"], caption="After CLAHE (what the detector saw)", width="stretch")
-                        else:
-                            md('<div class="lx" style="text-align:center;color:#9FB0D3;font-size:13px">Enhanced version appears here after Classify</div>')
-                    elif r:
-                        st.image(r["ann"], width="stretch")
-                    elif source:
-                        st.image(load_uploaded(source[1]) if source[0] == "upload" else load_path(source[1]), width="stretch")
-                    else:
-                        md('<div class="lx" style="text-align:center;color:#9FB0D3;font-size:13px">Your photo and detected landmarks appear here</div>')
-                if r and r["ok"] and view == "o":
-                    md('<div class="lx legend"><span><i style="background:rgb(230,50,50)"></i>top third of zones</span><span><i style="background:rgb(245,170,30)"></i>middle third</span>'
-                       '<span><i style="background:rgb(60,180,90)"></i>bottom third</span></div>'
-                       '<div class="lx hint">Colour = zone importance (RF, rank-based). The same for every photo.</div>')
+    def pick(i):
+        ss.exp_idx = i
 
-        with c3:
-            with st.container(key="card_res"):
-                md('<div class="lx h4"><em>03</em>Classification Results</div>')
-                if r and r["ok"]:
-                    md(bars_html(r["rank"]))
-                    md(f'<div class="lx note">Closest pattern in this model: <b>{esc(r["top"])}</b>. This model is weak: it was tested on signers it had never seen and often misses. Demo only.'
-                       + "".join(f" {esc(t)}" for t in r["notes"]) + '</div>')
-                    d = EXPRESSIONS.get(r["top_name"])
-                    if d:
-                        md(f'<div class="lx note"><b>What is “{esc(d[0])}”?</b> {esc(d[1])}</div>')
-                    md('<div class="lx hint">Numbers are the model’s raw scores, not probabilities. Compare the order, not the size.</div>')
-                elif r:
-                    md(bars_html(None, [nice(x) for x in EXPRESSIONS]))
-                    md(f'<div class="lx note">{esc(r["msg"])}</div>')
+    i = ss.exp_idx
+    key, name, definition, frames = EXPRESSIONS[i]
+    w = zw["per"].get(key, zw["overall"])
+    per_class = key in zw["per"]
+    tot = sum(w.values()) or 1.0
+    order = sorted(ZONE_ORDER, key=lambda z: w[z], reverse=True)
+    mx = max(w.values()) or 1.0
+    bars = "".join(f'<div class="br{" top" if z == order[0] else ""}"><span>{ZONE_NAME[z]}</span>'
+                   f'<i><b style="width:{100 * w[z] / mx:.0f}%"></b></i><em>{100 * w[z] / tot:.0f}%</em></div>'
+                   for z in order)
+    source = "for this expression" if per_class else "model-level, the same for every expression"
+    with st.container(key="darkband"):
+        gx('<span class="eyebrow">Expressions</span><h2>Nine expressions and their definitions.</h2>')
+        left, right = st.columns([1.25, 0.75], gap="large")
+        with left:
+            with st.container(key="exp_card"):
+                gx(f"""
+<div class="cx-top">
+  <div><span class="count">{i + 1} / {len(EXPRESSIONS)}</span><h3 class="card-name">{E(name)}</h3><p class="def">{E(definition)}</p></div>
+  <figure class="face-stage"><img alt="{E(name)}, one raw active frame from the dataset" src="{asset_uri(f'exp_{key}.jpg')}"></figure>
+</div>
+<p class="where">Most weight on {ZONE_NAME[order[0]].lower()} ({100 * w[order[0]] / tot:.0f}% of the five regions,
+{source}). An estimate from the model, not a causal effect.</p>
+<div class="br-list" aria-label="Share of zone importance across the five regions">{bars}</div>
+<p class="fr">{frames:,} active frames of this expression. The figure is one example frame from signer B.</p>""")
+                with st.container(horizontal=True, key="exp_ctrl"):
+                    st.button("←", key="exp_prev", on_click=step, args=(-1,), help="Previous expression")
+                    st.button("→", key="exp_next", on_click=step, args=(1,), help="Next expression")
+                    if st.button("See all nine", key="exp_all"):
+                        all_expressions_dialog()
+        with right, st.container(key="thumbs"):
+            for r in range(3):
+                cols = st.columns(3, gap="small")
+                for c in range(3):
+                    j = 3 * r + c
+                    with cols[c]:
+                        with st.container(key=f"thumb_{j}{'__on' if j == i else ''}"):
+                            st.button(f"{j + 1:02d}  \n{EXPRESSIONS[j][1]}", key=f"thumb_btn_{j}",
+                                      on_click=pick, args=(j,), width="stretch")
+
+    # ---- the model and its scores
+    f1_rows = "".join(
+        f'<div class="r"><span>{E(NAME[k])}</span><span class="t"><span class="m" style="width:{100 * F1_MLP[k]:.1f}%"></span>'
+        f'<span class="l" style="left:{100 * F1_BASELINE[k]:.1f}%"></span></span><span class="v">{F1_MLP[k]:.3f}</span></div>'
+        for k in NAME)
+    gx("""<div class="sec"><span class="eyebrow">The model</span>
+<h2>A small neural network, scored against a baseline.</h2>
+<p class="lede" style="margin-top:20px">The model is a multilayer perceptron (MLP). Its input is the 100
+normalized points, and its output is one raw score per expression.</p></div>""")
+    cta("how", "Read how it works →", "link", "study_how")
+    gx(f"""<div class="panel" style="margin-top:20px;background-color:var(--paper2)">
+<h3>Test F1 for each expression</h3>
+<p class="f1-key"><span class="k1"></span> MLP (demo model) <span class="k2"></span> Baseline (logistic regression)</p>
+<div class="f1">{f1_rows}</div>
+<p class="f1-key" style="margin-top:18px">Test macro-F1 of the MLP: <b>{MACRO_F1:.3f}</b> on a mixed split of both
+signers (80/10/10). Relative and topics are the weakest classes. Source: per_class_f1.csv.</p></div>
+<div class="sec"><span class="eyebrow">Research scope</span><h2>What this study does, and what it does not.</h2>
+<div class="two-white">
+  <div><h3>Does</h3><ul><li>Classifies a GFE from the landmarks of a single frame.</li>
+  <li>Trains and tests on data pooled from both signers (80/10/10).</li><li>Reports which regions are linked to predictions.</li></ul></div>
+  <div><h3>Does not</h3><ul><li>Translate sentences or recognize hand signs.</li><li>Test on new signers
+  (it is not signer-independent).</li><li>Run on live video or act as a reliable real-world recognizer.</li></ul></div>
+</div></div>""")
+    cta("demo", "Try the Demo", "orange", "study_demo")
+
+
+@st.dialog("All nine expressions", width="large")
+def all_expressions_dialog() -> None:
+    gx('<div class="all-grid">' + "".join(f"<div><b>{E(n)}</b><span>{E(d)}</span></div>"
+                                          for _, n, d, _ in EXPRESSIONS) + "</div>")
+
+
+def page_face() -> None:
+    zw = load_zone_weights()
+    w = zw["overall"]
+    ranks = rank_colours(w)
+    gx(f"""
+<figure class="face-banner page-in"><div class="fb-frame"><img alt="A face with the landmark mesh drawn over it" src="{asset_uri('face_banner.jpg')}">
+<span class="fb-tag">Landmark map, one frame</span></div>
+<div class="fb-facts"><div><b>100</b>face points per frame</div><div><b>9</b>expression classes</div><div><b>0</b>photos stored by the demo</div></div></figure>
+<div class="sec"><span class="eyebrow">Explore the face</span>
+<h2>Five regions. <span style="color:var(--orange)">Each one matters differently.</span></h2></div>""")
+    order = sorted(ZONE_ORDER, key=w.get, reverse=True)
+    left, right = st.columns(2, gap="large")
+    with right:
+        sel = st.pills("Face regions", ["all"] + order, default="all", key="face_region", label_visibility="collapsed",
+                       format_func=lambda z: "All regions" if z == "all" else ZONE_NAME[z])
+        sel = None if sel in (None, "all") else sel
+        if sel:
+            desc, note = ZONE_TEXT[sel]
+            title, rank = ZONE_NAME[sel], order.index(sel) + 1
+            note = f"{note} Rank {rank} of 5 in zone importance."
+        else:
+            title = "Five regions"
+            desc = "Pick a region to see it alone. The other regions dim."
+            note = "Colours show each region's rank: red is the top third, amber the middle, green the bottom."
+        tot = sum(w.values()) or 1.0
+        rows = "".join(
+            f'<div class="rb{" dim" if sel and z != sel else ""}"><span>{ZONE_NAME[z]}</span><span class="t"><span class="f" '
+            f'style="width:{100 * (w[z] / tot) / 0.40:.1f}%;background:{hexrgb(ranks[z])}"></span></span>'
+            f'<span class="v">{100 * w[z] / tot:.1f}%</span></div>' for z in order)
+        gx(f"""<div class="detail" aria-live="polite"><h3>{E(title)}</h3><p>{E(desc)}</p><p class="note2">{E(note)}</p></div>
+<div class="feat"><h3 style="font-size:20px">Zone importance</h3><div class="result-bars">{rows}</div>
+<p>How much the validation macro-F1 drops when the region is left out and the MLP is retrained (ablation),
+shown as a share of the five. It describes the model, not one face, and it is an estimate, not a causal effect.</p></div>""")
+    with left:
+        lays = "".join(f'<img class="lay{" on" if z == sel else ""}" alt="" src="{layer_uri(z, ranks[z])}">' for z in ZONE_ORDER)
+        gx(f"""<div class="stage{" focus" if sel else ""}">
+<img class="base" alt="Example face photo, front-facing" src="{asset_uri('hero_face.jpg')}">{lays}
+<img class="dots" alt="" src="{asset_uri('layer_dots.png')}"></div>""")
+    cta("demo", "Try the Demo", "orange", "face_demo")
+
+
+def page_how() -> None:
+    gx(f"""<div class="sec page-in"><span class="eyebrow">How it works</span><h2>From photo to prediction.</h2>
+<div class="steps">
+  <div class="step"><span class="n">1</span><h3>Image upload</h3><p>A JPG or PNG, front-facing. Large photos are scaled to 1280 px.</p></div>
+  <div class="step"><span class="n">2</span><h3>Landmark detection</h3><p>MediaPipe Face Landmarker finds the face points.</p></div>
+  <div class="step"><span class="n">3</span><h3>Preprocessing</h3><p>A fixed map picks the 100 points of the Kinect layout, then normalizes them into the point template.</p></div>
+  <div class="step"><span class="n">4</span><h3>MLP classification</h3><p>The 200 numbers are standardized and passed through the MLP, which gives nine raw scores.</p></div>
+  <div class="step"><span class="n">5</span><h3>Prediction</h3><p>The highest score is the closest pattern.</p></div>
+</div>
+<div class="model-card"><h3>Model information</h3>
+<table class="mtable">
+<tr><td>Model</td><td>Multilayer perceptron (MLP)</td></tr>
+<tr><td>Training data</td><td>Kinect face points from the UCI dataset, signers A and B pooled (80/10/10 split)</td></tr>
+<tr><td>Input</td><td>100 face points (x, y): MediaPipe landmarks mapped to the Kinect layout and normalized</td></tr>
+<tr><td>Template</td><td>Nose tip at the origin, eye line levelled, eye distance as the unit</td></tr>
+<tr><td>Output</td><td>Nine raw scores, one per GFE category</td></tr>
+<tr><td>Test macro-F1</td><td>{MACRO_F1:.3f} on the mixed split. Not signer-independent and not evaluated on photos.</td></tr>
+</table>
+<p class="note-bar">Raw decision scores, not probabilities. The demo bars are a softmax of these scores, for display only.</p>
+</div></div>""")
+    cta("demo", "Try the Demo", "orange", "how_demo")
+
+
+def page_demo() -> None:
+    ss = st.session_state
+    ss.setdefault("demo_nonce", 0)
+    ss.setdefault("demo_source", None)
+    ss.setdefault("demo_result", None)
+    ss.setdefault("demo_clahe", False)
+    ss.setdefault("demo_cam_on", False)
+    n = ss.demo_nonce
+
+    def on_upload():
+        ss.demo_source = "upload"
+
+    def on_camera():
+        ss.demo_source = "camera"
+
+    def on_example(name):
+        ss.demo_source = ("example", name)
+
+    def on_reset():
+        ss.demo_nonce += 1
+        ss.demo_source = None
+        ss.demo_result = None
+        ss.demo_clahe = False
+        ss.demo_cam_on = False
+        ss.pop("demo_photo", None)
+
+    gx("""<div class="sec page-in"><span class="eyebrow">Research demo</span>
+<h2>Try the <span style="color:var(--orange)">classifier.</span></h2>
+<p class="lede" style="margin-top:16px">Upload a photo, see which regions matter. Photos aren't saved.</p></div>""")
+    tracker_slot = st.empty()
+
+    # ---- the current photo
+    src, data, label = ss.demo_source, None, ""
+    if src == "upload":
+        f = ss.get(f"demo_up_{n}")
+        if f is not None:
+            data, label = f.getvalue(), f.name
+    elif src == "camera":
+        f = ss.get(f"demo_cam_{n}")
+        if f is not None:
+            data, label = f.getvalue(), "camera photo"
+    elif isinstance(src, tuple) and src[0] == "example":
+        p = os.path.join(EXAMPLES, os.path.basename(src[1]))
+        if os.path.exists(p):
+            with open(p, "rb") as fh:
+                data, label = fh.read(), src[1]
+    photo = None
+    if data:
+        h = hashlib.sha1(data).hexdigest()[:12]
+        photo = ss.get("demo_photo")
+        if not photo or photo["key"] != h:
+            rgb = decode_photo(data)
+            photo = {"key": h, "rgb": rgb, "label": label, "clahe": None, "dark": False, "thumbs": None}
+            if rgb is not None:
+                photo["dark"] = float(cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[..., 0].mean()) < 90
+            ss.demo_photo = photo
+    result = ss.demo_result if (photo and ss.demo_result and ss.demo_result.get("key") == photo["key"]) else None
+
+    left, right = st.columns([1, 1.2], gap="medium")
+    with left:
+        with st.container(key="demo_left"):
+            gx('<div class="chips"><span>Face the camera</span><span>Even light</span><span>Whole head in frame</span></div>')
+            st.file_uploader("Drop a photo here (JPG or PNG, up to 10 MB)", type=list(PHOTO_TYPES),
+                             key=f"demo_up_{n}", on_change=on_upload, max_upload_size=10)
+            exs = example_photos()
+            if exs:
+                gx('<p class="hint">Or try an example photo:</p>')
+                with st.container(key="demo_examples"):
+                    cols = st.columns(len(exs), gap="small")
+                for c, name in zip(cols, exs):
+                    with c:
+                        st.image(os.path.join(EXAMPLES, name), width="stretch")
+                        tag = re.sub(r"^\d+[._]?", "", os.path.splitext(name)[0]).split("_")[0].lower()
+                        st.button("Try", key=f"demo_ex_{name}", on_click=on_example, args=(name,),
+                                  width="stretch")
+                        if tag in POSED:
+                            gx(f'<p class="ex-cap">Posed as {E(POSED[tag])}</p>')
+            if st.toggle("Use the camera", key="demo_cam_on"):
+                st.camera_input("Take a photo", key=f"demo_cam_{n}", on_change=on_camera)
+
+            if photo and photo["rgb"] is None:
+                gx('<p class="msg err">That file could not be read as an image. Use a JPG or PNG.</p>')
+            elif photo:
+                if photo["clahe"] is None:
+                    try:
+                        _, cvp = load_engine()
+                        photo["clahe"] = cvp.enhance(photo["rgb"])
+                    except Exception:
+                        photo["clahe"] = False
+                if photo["thumbs"] is None:  # small previews, made once per photo
+                    photo["thumbs"] = [thumb_uri(photo["rgb"])] + (
+                        [thumb_uri(photo["clahe"])] if photo["clahe"] is not False else [])
+                on = bool(ss.demo_clahe)
+                clahe_fig = (f'<figure class="cmp{" on" if on else ""}"><img alt="Same photo after CLAHE contrast" '
+                             f'src="{photo["thumbs"][1]}"><figcaption>CLAHE contrast</figcaption></figure>'
+                             if len(photo["thumbs"]) > 1 else "")
+                gx(f'<div class="compare"><figure class="cmp{"" if on else " on"}"><img alt="Original photo" '
+                   f'src="{photo["thumbs"][0]}"><figcaption>Original</figcaption></figure>{clahe_fig}</div>')
+            with st.container(horizontal=True, vertical_alignment="center", key="demo_actions"):
+                st.toggle("CLAHE", key="demo_clahe", disabled=not (photo and photo["rgb"] is not None),
+                          help="Contrast fix (CLAHE) in the landmark step only. Off by default.")
+                clicked = st.button("Classify", type="primary", key="demo_classify",
+                                    disabled=not (photo and photo["rgb"] is not None))
+                st.button("Reset", key="demo_reset", on_click=on_reset)
+            tip_slot = st.empty()  # filled after the right column, once the result is known
+            gx('<p class="hint">Photo looks too dark? Turn on CLAHE, compare the two, then classify the one you prefer.</p>')
+
+    with right:
+        with st.container(key="demo_right"):
+            if clicked and photo and photo["rgb"] is not None:
+                with st.spinner("Scanning the face..."):
+                    result = run_model(photo["rgb"], bool(ss.demo_clahe))
+                result["key"] = photo["key"]
+                ss.demo_result = result
+            gx('<span class="result-head">Predicted expression</span>')
+            if not result:
+                gx("""<div class="empty"><h3>Your result shows up here</h3>
+<p class="muted">Upload a photo (or pick an example) and press Classify.</p>
+<div class="ldots" aria-hidden="true"><i></i><i></i><i></i></div></div>""")
+            else:
+                draw_result(result, bool(ss.demo_clahe))
+    gx(f"""<p class="foot-note">Research prototype, not a Libras translator. Demonstration only: the model was trained on
+landmark data from two signers and tested on a mixed split of that data (macro-F1 {MACRO_F1:.3f}). It is not
+signer-independent, was not evaluated on photos, and often misses on real photos. 2D only.</p>""")
+    if photo and photo["rgb"] is not None and not result:
+        tip = ("This photo looks dark. Turn on CLAHE to compare the two versions."
+               if photo["dark"] else "Photo ready. Press Classify, or turn on CLAHE to compare.")
+        tip_slot.html(f'<p class="msg">{tip}</p>')
+    step = 1 if not photo else (3 if result else 2)
+    tracker_slot.html('<div class="tracker" aria-label="Steps">' + "".join(
+        f'<span class="{"done" if k < step else ("now" if k == step else "")}"><b>{k}</b>{t}</span>'
+        for k, t in [(1, "Upload"), (2, "Scan"), (3, "Reveal")]) + "</div>")
+    cta("action", "Take Action", "royal", "demo_action")
+
+
+def draw_result(res: dict, clahe_now: bool) -> None:
+    if res.get("error"):
+        gx(f"""<p class="pred" style="font-size:34px">Something went wrong</p>
+<p class="pred-sub">The model could not read this photo ({E(res['error'][:160])}). Try another photo.</p>""")
+        return
+    scores = res["scores"]
+    if not scores:
+        why = ("Try a clear, front-facing photo with some background around the head, one face per photo."
+               if "no face" in res["msg"].lower() else re.sub(r"[*_]", "", res["msg"]))
+        gx(f'<p class="pred" style="font-size:40px">No face found</p><p class="pred-sub">{E(why)}</p>')
+        if res["img"]:
+            gx(f'<div class="res-img"><img alt="Your photo" style="max-height:320px" src="{res["img"]}"></div>')
+        return
+    order = sorted(scores, key=scores.get, reverse=True)
+    top = order[0]
+    used = "CLAHE contrast" if res["clahe"] else "original"
+    raw = f"Raw score {res['raw']:.2f}. " if res["raw"] is not None else ""
+    stale = ("" if res["clahe"] == clahe_now else
+             " <b>The CLAHE switch changed: press Classify again to use the other version.</b>")
+    rows = bar_rows([(NAME.get(k, k), scores[k], SCORE_HUES[i % len(SCORE_HUES)], i == 0)
+                     for i, k in enumerate(order)], "rb", scale=1.0)
+    zones = res["zones"] or load_zone_weights()["overall"]
+    gx(f"""<p class="pred">{E(NAME.get(top, top))}</p>
+<p class="pred-sub">{raw}Classified from the {used} photo. Bars are relative scores (a softmax of the raw scores), not probabilities.{stale}</p>
+<div class="res-img"><img alt="Photo with the five face regions shaded by importance rank" src="{res['img']}"></div>
+<div class="result-bars">{rows}</div>
+<div class="regions-result"><h4>Zone importance</h4>
+<p style="margin:0 0 10px">Overlay colours: red is the top third, amber the middle, green the bottom third.</p>
+<div class="result-bars" style="margin-top:0">{zone_bar_rows(zones)}</div>
+<p>Model-level (ablation on the validation set), the same for every photo. It describes the model, not your face.</p></div>""")
+
+
+def page_action() -> None:
+    ss = st.session_state
+    gx('<div class="sec page-in"><span class="eyebrow">Take action</span><h2>Every Voice <span style="color:var(--orange)">Belongs Here</span></h2></div>')
+    left, right = st.columns([1.2, 1], gap="large", vertical_alignment="center")
+    with left:
+        gx("""<p class="lede">Many Deaf people share ideas, jokes and everyday life through sign language, yet much of
+the world is still built without them in mind. This study is one small step toward technology that listens with its
+eyes, face included. You can be part of the story too.</p>""")
+        with st.container(horizontal=True, key="action_row"):
+            if st.button("Add my voice", type="primary", key="add_voice"):
+                ss.voice = True
+            with st.popover("Share with a friend"):
+                url = ""
+                try:
+                    url = str(st.context.url or "")
+                except Exception:
+                    pass
+                url = re.sub(r"/[^/?#]*([?#].*)?$", "/demo", url) if url.startswith("http") else ""
+                if url:
+                    st.code(url, language=None)
+                    st.caption("Copy the link with the button on the right.")
                 else:
-                    md(bars_html(None, [v[0] for v in EXPRESSIONS.values()]))
-                    md('<div class="lx hint">Scores for each expression appear here after Classify.</div>')
+                    st.caption("Copy this page's address from your browser and share the Demo page.")
+        if ss.get("voice"):
+            gx('<p class="msg">Thank you. Your voice helps make room for Deaf signers.</p>')
+    with right:
+        gx(f'<div class="faceCard"><img alt="Portrait photo used as a stock image with a landmark overlay for illustration" src="{asset_uri("portrait_side.jpg")}"></div>')
+    gx("""<div class="help">
+<div><span class="mono">01</span><h3>Say Hello</h3><p>Start with a greeting in Libras, or ask a Deaf friend how they like to communicate.</p></div>
+<div><span class="mono">02</span><h3>Listen</h3><p>Let Deaf signers lead. Watch, ask and learn before you decide anything for them.</p></div>
+<div><span class="mono">03</span><h3>Make Space</h3><p>Ask for captions, interpreters or visual alerts at the events you help run.</p></div>
+<div><span class="mono">04</span><h3>Share the Story</h3><p>Pass this study on to a classmate or teacher, and say what you learned.</p></div>
+</div>
+<div class="sec"><span class="eyebrow">Learn and support</span>
+<div class="learn">
+<a href="https://www.gov.br/ines/pt-br/assuntos/libras/informes-curso-de-libras" target="_blank" rel="noopener"><b>INES Libras course</b><span>Official course notices from INES.</span></a>
+<a href="https://feneis.org.br" target="_blank" rel="noopener"><b>FENEIS</b><span>The Deaf-led national federation in Brazil.</span></a>
+<a href="https://wfdeaf.org" target="_blank" rel="noopener"><b>World Federation of the Deaf</b><span>The global federation of national Deaf organizations.</span></a>
+</div></div>""")
+    with st.container(key="band"):
+        gx("""<div class="band"><h2>Everyone belongs in the conversation.</h2>
+<p>Thanks for stopping by. Explore the demo, share what you learned, and help us make room for every voice.</p></div>""")
+        with st.container(horizontal=True):
+            cta("demo", "Try the Demo", "dark", "band_demo")
+            cta("study", "Back to The Study", "light", "band_study")
 
-        z1, z2 = st.columns(2)
-        ok = bool(r and r["ok"])
-        with z1:
-            with st.container(key="card_z1"):
-                ttl = "Zone Importance: Predicted Output" + (f' (“{esc(r["top"])}”)' if ok else "")
-                md(f'<div class="lx h4"><em>04</em>{ttl}</div>')
-                if ok and r.get("zexpr"):
-                    md(bars_html(r["zexpr"]))
-                    md('<div class="lx hint">Changes with the expression the model picks. A model-level number, not a measurement of your face.</div>')
-                else:
-                    md(bars_html(None, ["Eyebrows", "Eyes", "Nose", "Mouth", "Face contour"]))
-        with z2:
-            with st.container(key="card_z2"):
-                md('<div class="lx h4"><em>05</em>Zone Importance: Overall</div>')
-                if ok:
-                    md(bars_html(r["zall"]))
-                    md('<div class="lx hint">The same for every photo. These are the colours on the face overlay.</div>')
-                else:
-                    md(bars_html(None, ["Eyebrows", "Eyes", "Nose", "Mouth", "Face contour"]))
 
-        md('''<div class="lx card limb"><div class="lt"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M12 11v6M12 7.5v.5"/></svg>Limitations</div>
-           <div class="lp">Trained using landmark data from two Libras signers.</div>
-           <div class="lp">2D analysis only: depth information is not considered.</div>
-           <div class="lp">Photo landmarks are approximately matched to Kinect landmarks, and the demo has not been evaluated on photos. Results may be inaccurate.</div></div>''')
-        with st.container(key="more"):
-            if st.button("Done exploring? See how you can help →", key="gh_sm_more"):
-                go_page("act")
-    md(FOOT)
+def page_about() -> None:
+    team = "".join(f"""<div class="member"><div class="photo" role="img" aria-label="Photo of team member {k + 1}">Photo</div>
+<dl class="meta"><div><dt>Name</dt><dd>{E(nm)}</dd></div><div><dt>Role</dt><dd>{E(rl)}</dd></div><div><dt>Email</dt><dd>{E(em)}</dd></div></dl></div>"""
+                   for k, (nm, rl, em) in enumerate(TEAM))
+    gx(f"""
+<div class="phead about bleed page-in"><div class="art" aria-hidden="true" style="background-image:url('{asset_uri('portrait_side.jpg')}')"></div>
+<div class="wrap"><div class="in"><span class="eyebrow">About</span><h1>The people <em>and the data.</em></h1></div></div></div>
+<div class="sec"><span class="eyebrow">Research team</span><h2>Three members, one study.</h2>
+<div class="team">{team}</div>
+<div class="about-grid">
+  <div><h3>Acknowledgments</h3><p>Freitas, F., Barbosa, F. and Peres, S. (2014). Grammatical Facial Expressions.
+  UCI Machine Learning Repository. Licensed CC BY 4.0.
+  <a href="https://doi.org/10.24432/C59S3R" target="_blank" rel="noopener">doi.org/10.24432/C59S3R</a></p></div>
+  <div><h3>Technologies</h3><p>Python, MediaPipe, NumPy, scikit-learn and Streamlit.</p></div>
+  <div style="grid-column:1 / -1"><h3>Disclaimer</h3><p>This is a research prototype, not a complete Libras
+  translator. Predictions are model outputs, not definitive linguistic interpretations. The demo does not store photos.</p></div>
+</div></div>""")
+    cta("demo", "Try the Demo", "orange", "about_demo")
 
-# ================================================================ TAKE ACTION
-else:
-    face_vars(f1=True)
-    with st.container(key="camp"):
-        a, b = st.columns([1.1, 0.9], gap="large", vertical_alignment="center")
-        with a:
-            md('<div class="lx"><span class="tag">OUR CAUSE</span><div class="big">Every <span class="a">Voice</span><br>Belongs Here</div>'
-               '<div class="cp">Many Deaf people share ideas, jokes and everyday life through sign language, yet much of the world is still built without them in mind. '
-               'This study is one small step toward technology that listens with its eyes, face included. You can be part of the story too.</div></div>')
-            with st.container(horizontal=True, key="prow"):
-                if st.button("Thank you ✓" if st.session_state.pledged else "Add my voice", key="or_pledge"):
-                    st.session_state.pledged = True
-                    st.rerun()
-                if st.button("Share with a friend", key="gh_share"):
-                    st.session_state.share = True
-                    st.rerun()
-            if st.session_state.pledged:
-                md('<div class="lx thx">Thanks for listening. Small gestures add up.</div>')
-            if st.session_state.share:
-                st.caption("Copy this link and send it to a friend:")
-                st.code(LIVE_URL, language=None)
-        with b:
-            md('<div class="lx cf" role="img" aria-label="Face"></div>')
-    md('''<div class="lx facts"><div class="card fc"><b>9</b><span>grammatical facial expressions the study classifies</span></div>
-      <div class="card fc"><b>100</b><span>landmarks mapped on every face to see what the model relies on</span></div>
-      <div class="card fc"><b>2</b><span>signers in the training data. Many more voices deserve a place.</span></div></div>
-      <div class="lx sec"><div class="t">Small Ways to Help</div><div class="acts">
-      <div class="card ac"><i>01</i><b>Say Hello</b><div class="ap">Learn a few signs, like “hello” and “thank you”. Even a little effort helps people feel welcome.</div></div>
-      <div class="card ac"><i>02</i><b>Listen</b><div class="ap">Follow Deaf creators and educators, and let their voices lead the conversation.</div></div>
-      <div class="card ac"><i>03</i><b>Make Space</b><div class="ap">When you host a call or event, keep the interpreter’s face clear and well lit so everyone can follow along.</div></div>
-      <div class="card ac"><i>04</i><b>Share the Story</b><div class="ap">Pass this page to a friend, classmate or teacher. Awareness starts with one conversation.</div></div></div></div>''')
-    with st.container(key="close"):
-        md('<div class="lx close-h">Everyone belongs<br>in the conversation.</div><div class="lx close-p">Thanks for stopping by. Explore the demo, share what you learned, and help us make room for every voice.</div>')
-        with st.container(horizontal=True, horizontal_alignment="center", key="crow"):
-            if st.button("Try the Demo →", key="dk_try"):
-                go_page("demo")
-            if st.button("Back to The Study", key="ol_back"):
-                go_page("study")
-    md(FOOT)
+
+# ---------------------------------------------------------------- navigation
+NAV_MAIN = [("home", "Home", "Where the face speaks grammar."),
+            ("study", "The Study", "Nine expressions and how the model reads them."),
+            ("demo", "Demo", "Upload a photo and see which regions matter."),
+            ("action", "Take Action", "Learn, share and support Libras signers.")]
+NAV_MORE = [("face", "Explore the Face"), ("how", "How It Works"), ("about", "About")]
+PAGE_FUNCS = {"home": page_home, "study": page_study, "face": page_face, "how": page_how,
+              "demo": page_demo, "action": page_action, "about": page_about}
+TITLES = {"home": "Libras GFE Classifier", "study": "The Study", "face": "Explore the Face",
+          "how": "How It Works", "demo": "Demo", "action": "Take Action", "about": "About"}
+
+
+def build_pages() -> dict:
+    if not PAGES:
+        for k, fn in PAGE_FUNCS.items():
+            if k == "home":
+                PAGES[k] = st.Page(fn, title=TITLES[k], default=True)
+            else:
+                PAGES[k] = st.Page(fn, title=f"{TITLES[k]} | Libras GFE", url_path=k)
+    return PAGES
+
+
+def draw_header(current: str) -> None:
+    with st.container(key="topbar"):
+        cols = st.columns([0.75, 1, 1, 1, 1, 0.75], gap="medium", vertical_alignment="top")
+        with cols[0]:
+            with st.container(key="ring"):
+                st.page_link(PAGES["home"], label="Libras")
+        for col, (k, label, desc) in zip(cols[1:5], NAV_MAIN):
+            with col:
+                with st.container(key=f"nav_{k}{'__on' if k == current else ''}"):
+                    st.page_link(PAGES[k], label=label)
+                    st.html(f'<span class="navd">{E(desc)}</span>')
+        with cols[5]:
+            with st.container(key="more"):
+                more_label = next((t for k, t in NAV_MORE if k == current), "More pages")
+                with st.popover(more_label):
+                    for k, label in NAV_MORE:
+                        st.page_link(PAGES[k], label=label)
+
+
+def draw_footer() -> None:
+    st.html("""<div class="foot"><span>Libras GFE Classifier, a machine learning course project. Demonstration only.</span>
+<span>Portraits are stock images with a landmark overlay added for illustration.</span></div>""")
+
+
+def render(page_key: str) -> None:
+    """Draw one page without the navigation (used by the Phase 3 notebook tests)."""
+    build_pages()
+    st.html(CSS)
+    PAGE_FUNCS[page_key]()
+
+
+def main() -> None:
+    st.set_page_config(page_title="Libras GFE Classifier", page_icon=":material/sign_language:",
+                       layout="wide", initial_sidebar_state="collapsed")
+    st.html(CSS)
+    pages = build_pages()
+    nav = st.navigation(list(pages.values()), position="hidden")
+    current = next((k for k, p in pages.items() if p.url_path == nav.url_path), "home")
+    draw_header(current)
+    nav.run()
+    draw_footer()
+
+
+if __name__ == "__main__":
+    main()

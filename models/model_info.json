@@ -1,0 +1,33 @@
+{
+  "track": "B (mixed signers, 80/10/10 by segment)",
+  "winner": "MLP",
+  "features": "coords200",
+  "augmentation": [],
+  "class_weight": false,
+  "settings": {
+    "lr": 0.03,
+    "wd": 0.001,
+    "dropout": 0.1,
+    "hidden": [
+      512,
+      256
+    ],
+    "bs": 128,
+    "act": "gelu",
+    "opt": "sgd"
+  },
+  "test": {
+    "acc": 0.7181,
+    "macro_P": 0.7145,
+    "macro_R": 0.7196,
+    "macro_F1": 0.714,
+    "F1_std": 0.0141,
+    "vote_F1": 0.7984,
+    "val_F1": 0.7555
+  },
+  "split_seed": 42,
+  "checkpoint_seed": 50,
+  "checkpoint_val_F1": 0.764991011735231,
+  "checkpoint_test_F1": 0.6944481951401793,
+  "input": "normalize_rows -> coords200 -> final_scaler.pkl -> model"
+}

@@ -1,0 +1,11 @@
+{
+  "model": "mlp",
+  "features": "coords200",
+  "top80": null,
+  "hidden": [
+    512,
+    256
+  ],
+  "act": "gelu",
+  "zone_columns": null
+}
