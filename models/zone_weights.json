@@ -1,12 +1,86 @@
 {
   "overall": {
+    "eyes": 0.19042013238549474,
+    "eyebrows": 0.27910540103003345,
+    "nose": 0.20645982934647325,
+    "mouth": 0.1836391904432353,
+    "face_contour": 0.14037544679476313
+  },
+  "per_expression": {
+    "affirmative": {
+      "eyes": 0.0058601068096258,
+      "eyebrows": 0.0382141775094457,
+      "nose": 0.0159507307128639,
+      "mouth": 0.0219179293915628,
+      "face_contour": 0.0367590427164958
+    },
+    "conditional": {
+      "eyes": 0.0018466921659259,
+      "eyebrows": 0.0140403355546383,
+      "nose": 0.0006763483931195,
+      "mouth": -0.0028998043487805,
+      "face_contour": -0.0190076801703098
+    },
+    "doubt_question": {
+      "eyes": 0.0180351365564048,
+      "eyebrows": -0.0032182113276347,
+      "nose": 0.0133098883130429,
+      "mouth": 0.0197855188609467,
+      "face_contour": 0.0088314972938251
+    },
+    "emphasis": {
+      "eyes": 0.0161267536153602,
+      "eyebrows": 0.0427348454508118,
+      "nose": 0.0098411030500057,
+      "mouth": 0.0600268524230633,
+      "face_contour": -0.0011595415158522
+    },
+    "negative": {
+      "eyes": 0.00933052572359,
+      "eyebrows": -0.0063422567118825,
+      "nose": 0.0057505376851744,
+      "mouth": -0.0272501139385995,
+      "face_contour": -0.0002968252310701
+    },
+    "relative": {
+      "eyes": 0.0197756295397439,
+      "eyebrows": 0.0008663876837172,
+      "nose": 0.039906382587067,
+      "mouth": 0.0003065630938885,
+      "face_contour": 0.03571802978912
+    },
+    "topics": {
+      "eyes": 0.0372669866790074,
+      "eyebrows": 0.053662235546475,
+      "nose": 0.0446254197445323,
+      "mouth": 0.0541684210020939,
+      "face_contour": 0.0243805099066922
+    },
+    "wh_question": {
+      "eyes": 0.0008784351776047,
+      "eyebrows": 0.0063290376384835,
+      "nose": 0.0005925473056979,
+      "mouth": 0.0002988150358049,
+      "face_contour": 0.0008784698307913
+    },
+    "yn_question": {
+      "eyes": 0.0030188454561881,
+      "eyebrows": 0.0180796391245202,
+      "nose": -0.0090680099215039,
+      "mouth": -0.0182083912826942,
+      "face_contour": -0.003435889095092
+    }
+  },
+  "uniform_fallback": [],
+  "method": "ablation: drop in TEST macro-F1 when the zone is removed and the MLP is retrained (mean of 15 paired seeds), as shares of the five zones",
+  "overall_validation": {
     "eyes": 0.05612296161637327,
     "eyebrows": 0.21558842981987175,
     "nose": 0.08756331278714084,
     "mouth": 0.3569985951492635,
     "face_contour": 0.28372670062735067
   },
-  "per_expression": {
+  "per_expression_validation": {
     "affirmative": {
       "eyes": 0.004050192371420704,
       "eyebrows": 0.2725959580575837,
@@ -70,7 +144,5 @@
       "mouth": 0.0,
       "face_contour": 0.27390153768486397
     }
-  },
-  "uniform_fallback": [],
-  "method": "ablation: drop in VALIDATION macro-F1 when the zone is removed and the MLP is retrained"
+  }
 }
