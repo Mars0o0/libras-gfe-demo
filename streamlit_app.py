@@ -71,14 +71,17 @@ ZONE_TEXT = {
 # same colours and rule as src/overlay_view.py: top third red, middle amber, bottom third green
 RANK_RED, RANK_AMBER, RANK_GREEN = (230, 50, 50), (245, 170, 30), (60, 180, 90)
 SCORE_HUES = ["#FF9A3D", "#F2C16B", "#6EE7B7", "#3CC7C0", "#4FB0FF", "#6F8DFF", "#A08BFF", "#E879B0", "#FF4D63"]
-# example photo tag -> the expression the person was asked to pose (only for the caption)
-POSED = {"whq": "WH question", "ynq": "Yes/no question", "neg": "Negative", "cond": "Conditional",
-         "topic": "Topics", "aff": "Affirmative", "emph": "Emphasis", "rel": "Relative", "doubt": "Doubt question"}
+TEAM = [  # alphabetical by surname: name, role, email, photo in assets/
+    ("Marrah Princess C. Librea", "Designer 1 / Assistant Developer", "mpclibrea01202401033@usep.edu.ph", "team_librea.jpg"),
+    ("Cristine Jean M. Mahilum", "Lead Developer", "cjmmahilum01202400399@usep.edu.ph", "team_mahilum.jpg"),
+    ("Dianne Mye G. Mahinay", "Designer 2", "dmgmahinay01202401032@usep.edu.ph", "team_mahinay.jpg"),
+]
 
-TEAM = [  # name, role, email: fill in before the final demo
-    ("To be added", "To be added", "To be added"),
-    ("To be added", "To be added", "To be added"),
-    ("To be added", "To be added", "To be added"),
+LEARN = [  # Take Action: one place to learn, one local community, one global (title, text, url)
+    ("Learn Filipino Sign Language", "FSL courses from the School of Deaf Education and Applied Studies, De La Salle-College of Saint Benilde.",
+     "https://sdeas.benilde.edu.ph/filipinosignlanguagelearningprogram"),
+    ("Philippine Federation of the Deaf", "The national Deaf organization in the Philippines.", "https://pfdeaf.org"),
+    ("World Federation of the Deaf", "The global federation of national Deaf organizations.", "https://wfdeaf.org"),
 ]
 
 PAGES: dict = {}  # filled by build_pages()
@@ -201,6 +204,33 @@ def run_model(rgb: np.ndarray, use_clahe: bool) -> dict:
     }
 
 
+def clean_example(rgb: np.ndarray) -> np.ndarray:
+    """The public test photos carry a white tag (WHQ, YNQ, ...) in the top-left corner. Paint it out.
+    Only near-white pixels in that corner are touched; a photo without a tag comes back unchanged."""
+    h, w = rgb.shape[:2]
+    bh, bw = max(1, int(h * 0.18)), max(1, int(w * 0.30))
+    box = rgb[:bh, :bw].astype(np.int16)
+    white = (box.min(axis=2) > 185) & ((box.max(axis=2) - box.min(axis=2)) < 60)
+    if not 0.0005 < white.mean() < 0.12:
+        return rgb
+    mask = np.zeros((h, w), np.uint8)
+    mask[:bh, :bw] = white.astype(np.uint8) * 255
+    mask = cv2.dilate(mask, np.ones((5, 5), np.uint8), iterations=2)
+    return cv2.inpaint(rgb, mask, 5, cv2.INPAINT_TELEA)
+
+
+@st.cache_data(show_spinner=False)
+def example_bytes(name: str) -> bytes:
+    """Example photo, label removed, as JPEG bytes (what the Demo page classifies and shows)."""
+    with open(os.path.join(EXAMPLES, os.path.basename(name)), "rb") as fh:
+        rgb = decode_photo(fh.read())
+    if rgb is None:
+        return b""
+    buf = io.BytesIO()
+    Image.fromarray(clean_example(rgb)).save(buf, "JPEG", quality=92)
+    return buf.getvalue()
+
+
 def example_photos() -> list:
     if not os.path.isdir(EXAMPLES):
         return []
@@ -279,7 +309,22 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opa
 .bleed{margin-left:calc(50% - 50vw);margin-right:calc(50% - 50vw)}
 
 /* ---------- header ---------- */
-.st-key-topbar{border-bottom:1px solid var(--line);padding:18px 0 16px;margin-bottom:0}
+[data-testid="stLayoutWrapper"]:has(> .st-key-hdr){position:sticky;top:0;z-index:990}
+.st-key-hdr{margin-left:calc(50% - 50vw);width:100vw!important;min-width:100vw;max-width:none;padding:0 var(--edge);gap:0;background:rgba(6,12,38,.94);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
+.st-key-topbar{padding:18px 0 16px;max-height:320px;overflow:hidden;border-bottom:1px solid var(--line);transition:max-height .5s var(--ease),padding .5s var(--ease),opacity .4s var(--ease),transform .5s var(--ease)}
+.st-key-hdr:has(#hdr-collapse:checked) .st-key-topbar{max-height:0;padding-top:0;padding-bottom:0;opacity:0;transform:translateY(-18px);pointer-events:none;border-bottom-color:transparent}
+.hdr-toggle{display:flex;align-items:center;justify-content:center;width:100%;height:28px;cursor:pointer}
+.hdr-toggle .chip{display:grid;place-items:center;width:52px;height:22px;border-radius:999px;background:var(--deep);box-shadow:inset 0 0 0 1px var(--line);color:var(--mute);transition:color .2s var(--ease),box-shadow .2s var(--ease),background-color .2s var(--ease)}
+.hdr-toggle:hover .chip{color:var(--head);box-shadow:inset 0 0 0 1px rgba(255,154,61,.55);background:var(--indigo)}
+#hdr-collapse:focus-visible + .hdr-toggle .chip{box-shadow:inset 0 0 0 2px var(--orange)}
+.hdr-toggle .chev i{display:block;width:7px;height:7px;border-left:2px solid currentColor;border-top:2px solid currentColor;transform:translateY(2px) rotate(45deg);transition:transform .35s var(--ease)}
+#hdr-collapse:checked + .hdr-toggle .chev i{transform:translateY(-2px) rotate(225deg)}
+.hdr-toggle .chev{display:block;line-height:0;animation:bobUp 2.4s var(--ease) infinite}
+#hdr-collapse:checked + .hdr-toggle .chev{animation-name:bobDown}
+.hdr-toggle:hover .chev{animation-duration:1s}
+@keyframes bobUp{0%,100%{transform:translateY(1px)}50%{transform:translateY(-2px)}}
+@keyframes bobDown{0%,100%{transform:translateY(-1px)}50%{transform:translateY(2px)}}
+.vh{position:absolute!important;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 .st-key-ring a{width:96px;height:96px;border-radius:50%;border:2px solid var(--white);display:flex!important;flex-direction:column;align-items:center;justify-content:center;gap:4px;background:transparent!important;padding:0!important}
 .st-key-ring a p,.st-key-ring a span{font-size:18px!important;font-weight:700!important;color:var(--head)!important;line-height:1}
 .st-key-ring a::after{content:"GFE LAB";font-family:var(--mono);font-size:10px;letter-spacing:.3em;color:var(--head)}
@@ -303,8 +348,8 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opa
   .st-key-topbar [data-testid="stColumn"]:first-child,.st-key-topbar [data-testid="stColumn"]:last-child{order:1}
   [class*="st-key-nav_"]{padding-top:12px}
 }
-.st-key-thumbs [data-testid="stHorizontalBlock"],.st-key-demo_examples [data-testid="stHorizontalBlock"]{flex-wrap:nowrap}
-.st-key-thumbs [data-testid="stColumn"],.st-key-demo_examples [data-testid="stColumn"]{min-width:0!important;flex:1 1 0!important}
+.st-key-demo_examples [data-testid="stHorizontalBlock"]{flex-wrap:nowrap}
+.st-key-demo_examples [data-testid="stColumn"]{min-width:0!important;flex:1 1 0!important}
 
 /* ---------- link buttons (st.page_link) ---------- */
 [class*="st-key-cta_"]{width:auto!important;flex:0 0 auto!important}
@@ -408,7 +453,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opa
 
 /* ---------- study: expressions ---------- */
 .st-key-darkband{margin-left:calc(50% - 50vw);width:100vw!important;min-width:100vw;max-width:none;padding:64px var(--edge);margin-top:56px;background-image:radial-gradient(rgba(200,214,255,.11) 1px,transparent 1.3px),linear-gradient(180deg,var(--midnight) 0%,#14257A 30%,#060C26 100%);background-size:22px 22px,auto}
-.st-key-exp_card{background:var(--paper2);border-radius:26px;padding:36px 40px;box-shadow:inset 0 1px 0 rgba(200,214,255,.25)}
 .cx-top{display:grid;grid-template-columns:1fr 240px;gap:24px;align-items:start}
 .count{font-family:var(--mono)!important;font-size:13px;color:#B5501B}
 .gx .card-name{font-size:clamp(34px,4vw,52px);line-height:1;color:var(--ink);margin-top:14px;letter-spacing:-.03em}
@@ -424,12 +468,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opa
 .br.top span{color:var(--ink);font-weight:700}
 .br em{font-style:normal;font-family:var(--mono);font-size:12px;text-align:right;color:#2A3560}
 .fr{font-size:14px;color:#4B5680;margin-top:16px}
-.st-key-exp_card button[kind="secondary"]{color:var(--ink);box-shadow:inset 0 0 0 1px rgba(14,22,70,.25)}
-.st-key-exp_card button[kind="secondary"]:hover{background:var(--paper);color:var(--ink)}
-[class*="st-key-thumb_"] button{width:100%;justify-content:flex-start;text-align:left;background:var(--deep)!important;color:var(--body)!important;border-radius:14px!important;padding:14px 12px!important;box-shadow:none!important;border:1px solid transparent!important;min-height:72px;flex-direction:column;align-items:flex-start}
-[class*="st-key-thumb_"] button:hover{background:var(--indigo)!important}
-[class*="st-key-thumb_"][class*="__on"] button{background:var(--indigo)!important;color:var(--head)!important;border-color:var(--orange)!important}
-[class*="st-key-thumb_"] button p{font-size:14px;text-align:left}
 .all-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
 .all-grid div{background:var(--indigo);border-radius:14px;padding:16px}
 .all-grid b{display:block;color:var(--head)}
@@ -448,10 +486,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opa
 .stage{position:relative;aspect-ratio:900/611;border-radius:22px;overflow:hidden;background:var(--deep);box-shadow:inset 0 0 0 1px var(--line)}
 .stage img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transition:opacity .35s var(--ease),filter .35s var(--ease)}
 .stage .dots{opacity:.9}
-.stage.focus .base{filter:brightness(.38) saturate(.5)}
-.stage.focus .lay{opacity:.1}
-.stage.focus .lay.on{opacity:1}
-.stage.focus .dots{opacity:.12}
 .detail{margin-top:20px;background:var(--deep);border-radius:22px;padding:30px}
 .gx .detail h3{font-size:34px;line-height:1.1}
 .detail p{margin-top:12px}
@@ -459,9 +493,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opa
 .feat{background:var(--deep);border-radius:22px;padding:30px;margin-top:18px}
 .feat .rb .t{background:var(--indigo)}
 .feat .rb .v{color:var(--head)}
-.feat .rb.dim{opacity:.3}
 .feat p{font-size:14px;color:var(--mute);margin-top:18px}
-.st-key-face_region [data-testid="stButtonGroup"] button{border-radius:999px;font-weight:600}
 
 /* ---------- how it works ---------- */
 .steps{display:grid;grid-template-columns:repeat(5,1fr);gap:16px;margin-top:48px;position:relative}
@@ -571,6 +603,127 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opa
   .zoom{transform:scale(1.6)}.lens-in .lay{opacity:1}.lens-in .ld{opacity:.45}.gx .hl{clip-path:none}
   body::after{display:none}
 }
+/* ---------- study carousel (radio buttons, no reruns) ---------- */
+.car{position:relative;margin-top:36px}
+.car-grid{display:grid;grid-template-columns:1.25fr .75fr;gap:40px;align-items:start}
+.card-exp{display:none;flex-direction:column;background:var(--paper2);color:var(--ink);border-radius:26px;padding:40px;min-height:400px;box-shadow:inset 0 1px 0 rgba(200,214,255,.25);animation:cardIn .35s var(--ease) both}
+@keyframes cardIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.ctrl{display:flex;gap:10px;margin-top:22px;flex-wrap:wrap}
+.cbtn{width:46px;height:46px;border-radius:50%;border:1px solid rgba(14,22,70,.2);color:var(--ink);cursor:pointer;display:grid;place-items:center;transition:background-color .2s var(--ease)}
+.cbtn:hover{background:var(--paper)}
+.arw{font-size:18px;line-height:1;font-family:system-ui,sans-serif}
+.cbtn.all{width:auto;border-radius:999px;padding:0 18px;font-size:14px;font-weight:600}
+.thumbs{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;align-content:start}
+.th{display:block;background:var(--deep);color:var(--body);border:1px solid transparent;border-radius:14px;padding:14px 12px;font-size:14px;line-height:1.35;cursor:pointer;min-height:74px;transition:background-color .2s var(--ease),border-color .2s var(--ease),color .2s var(--ease);-webkit-tap-highlight-color:transparent}
+.th:hover{background:var(--indigo)}
+.th small{display:block;font-family:var(--mono);font-size:11px;color:var(--mute);margin-bottom:4px}
+.car-hint{margin-top:20px;font-size:14px;color:var(--mute)}
+.modal{position:fixed;inset:0;z-index:1000;display:none;place-items:center;padding:16px}
+.modal .backdrop{position:absolute;inset:0;background:rgba(6,12,38,.8);cursor:pointer}
+.modal .dlg{position:relative;background:var(--deep);border-radius:24px;padding:36px;max-width:920px;width:100%;max-height:90vh;overflow:auto;animation:cardIn .3s var(--ease) both}
+.gx .modal .dlg h3{margin-bottom:18px}
+.close-btn{display:inline-flex;margin-top:24px;border-radius:999px;padding:12px 24px;font-weight:600;color:var(--head);box-shadow:inset 0 0 0 1px var(--line);cursor:pointer}
+.close-btn:hover{background:rgba(200,214,255,.08)}
+#allnine:checked ~ .modal{display:grid}
+.cbtn,.pill,.th,.close-btn{-webkit-tap-highlight-color:transparent;user-select:none}
+
+/* ---------- explore the face (radio buttons, no reruns) ---------- */
+.ex-grid{display:grid;grid-template-columns:1fr 1fr;gap:48px;align-items:start;margin-top:36px}
+.pills{display:flex;flex-wrap:wrap;gap:10px}
+.pill{border-radius:999px;padding:11px 18px;font-size:14px;font-weight:600;cursor:pointer;background:var(--indigo);color:var(--body);display:inline-flex;align-items:center;gap:8px;transition:background-color .2s var(--ease),color .2s var(--ease)}
+.pill::before{content:"";width:10px;height:10px;border-radius:50%;background:var(--c)}
+.pill.p-all{background:transparent;box-shadow:inset 0 0 0 1px var(--line)}
+.pill.p-all::before{display:none}
+.det{display:none;animation:cardIn .3s var(--ease) both}
+.feat .rb{transition:opacity .3s var(--ease)}
+.stage .lay{opacity:1}
+
+/* ---------- face banner corners (design 23) ---------- */
+.fb-frame::before{content:"";position:absolute;inset:16px;z-index:1;pointer-events:none;opacity:.8;background:linear-gradient(var(--head),var(--head)) left top/22px 1.5px no-repeat,linear-gradient(var(--head),var(--head)) left top/1.5px 22px no-repeat,linear-gradient(var(--head),var(--head)) right top/22px 1.5px no-repeat,linear-gradient(var(--head),var(--head)) right top/1.5px 22px no-repeat,linear-gradient(var(--head),var(--head)) left bottom/22px 1.5px no-repeat,linear-gradient(var(--head),var(--head)) left bottom/1.5px 22px no-repeat,linear-gradient(var(--head),var(--head)) right bottom/22px 1.5px no-repeat,linear-gradient(var(--head),var(--head)) right bottom/1.5px 22px no-repeat}
+
+/* ---------- team photos, example photos ---------- */
+.member img.pic{display:block;width:112px;height:112px;border-radius:16px;object-fit:cover;margin-bottom:22px;box-shadow:0 0 0 1px var(--line)}
+.meta dd{overflow-wrap:anywhere}
+.meta dd a{color:var(--body)}
+.meta dd a:hover{color:var(--orange)}
+.ex-img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:12px}
+@media(max-width:920px){.car-grid,.ex-grid{grid-template-columns:1fr}.thumbs{order:-1}}
+@media(max-width:640px){.card-exp{padding:28px 22px}.thumbs{gap:8px}.th{padding:12px 10px;font-size:13px}}
+#exp-0:checked ~ .car-grid .c0{display:flex}
+#exp-0:checked ~ .car-grid .th0{background:var(--indigo);color:var(--head);border-color:var(--orange)}
+#exp-0:focus-visible ~ .car-grid .th0{outline:3px solid var(--orange);outline-offset:2px}
+#exp-1:checked ~ .car-grid .c1{display:flex}
+#exp-1:checked ~ .car-grid .th1{background:var(--indigo);color:var(--head);border-color:var(--orange)}
+#exp-1:focus-visible ~ .car-grid .th1{outline:3px solid var(--orange);outline-offset:2px}
+#exp-2:checked ~ .car-grid .c2{display:flex}
+#exp-2:checked ~ .car-grid .th2{background:var(--indigo);color:var(--head);border-color:var(--orange)}
+#exp-2:focus-visible ~ .car-grid .th2{outline:3px solid var(--orange);outline-offset:2px}
+#exp-3:checked ~ .car-grid .c3{display:flex}
+#exp-3:checked ~ .car-grid .th3{background:var(--indigo);color:var(--head);border-color:var(--orange)}
+#exp-3:focus-visible ~ .car-grid .th3{outline:3px solid var(--orange);outline-offset:2px}
+#exp-4:checked ~ .car-grid .c4{display:flex}
+#exp-4:checked ~ .car-grid .th4{background:var(--indigo);color:var(--head);border-color:var(--orange)}
+#exp-4:focus-visible ~ .car-grid .th4{outline:3px solid var(--orange);outline-offset:2px}
+#exp-5:checked ~ .car-grid .c5{display:flex}
+#exp-5:checked ~ .car-grid .th5{background:var(--indigo);color:var(--head);border-color:var(--orange)}
+#exp-5:focus-visible ~ .car-grid .th5{outline:3px solid var(--orange);outline-offset:2px}
+#exp-6:checked ~ .car-grid .c6{display:flex}
+#exp-6:checked ~ .car-grid .th6{background:var(--indigo);color:var(--head);border-color:var(--orange)}
+#exp-6:focus-visible ~ .car-grid .th6{outline:3px solid var(--orange);outline-offset:2px}
+#exp-7:checked ~ .car-grid .c7{display:flex}
+#exp-7:checked ~ .car-grid .th7{background:var(--indigo);color:var(--head);border-color:var(--orange)}
+#exp-7:focus-visible ~ .car-grid .th7{outline:3px solid var(--orange);outline-offset:2px}
+#exp-8:checked ~ .car-grid .c8{display:flex}
+#exp-8:checked ~ .car-grid .th8{background:var(--indigo);color:var(--head);border-color:var(--orange)}
+#exp-8:focus-visible ~ .car-grid .th8{outline:3px solid var(--orange);outline-offset:2px}
+#reg-all:checked ~ .ex-grid .p-all{background:var(--head);color:var(--midnight);box-shadow:none}
+#reg-all:checked ~ .ex-grid .det-all{display:block}
+#reg-all:focus-visible ~ .ex-grid .p-all{outline:3px solid var(--orange);outline-offset:2px}
+#reg-eyebrows:checked ~ .ex-grid .p-eyebrows{background:var(--head);color:var(--midnight);box-shadow:none}
+#reg-eyebrows:checked ~ .ex-grid .det-eyebrows{display:block}
+#reg-eyebrows:focus-visible ~ .ex-grid .p-eyebrows{outline:3px solid var(--orange);outline-offset:2px}
+#reg-eyebrows:checked ~ .ex-grid .stage .base{filter:brightness(.38) saturate(.5)}
+#reg-eyebrows:checked ~ .ex-grid .stage .lay{opacity:.1}
+#reg-eyebrows:checked ~ .ex-grid .stage .lay-eyebrows{opacity:1}
+#reg-eyebrows:checked ~ .ex-grid .stage .dots{opacity:.12}
+#reg-eyebrows:checked ~ .ex-grid .feat .rb{opacity:.3}
+#reg-eyebrows:checked ~ .ex-grid .feat .rb-eyebrows{opacity:1}
+#reg-eyes:checked ~ .ex-grid .p-eyes{background:var(--head);color:var(--midnight);box-shadow:none}
+#reg-eyes:checked ~ .ex-grid .det-eyes{display:block}
+#reg-eyes:focus-visible ~ .ex-grid .p-eyes{outline:3px solid var(--orange);outline-offset:2px}
+#reg-eyes:checked ~ .ex-grid .stage .base{filter:brightness(.38) saturate(.5)}
+#reg-eyes:checked ~ .ex-grid .stage .lay{opacity:.1}
+#reg-eyes:checked ~ .ex-grid .stage .lay-eyes{opacity:1}
+#reg-eyes:checked ~ .ex-grid .stage .dots{opacity:.12}
+#reg-eyes:checked ~ .ex-grid .feat .rb{opacity:.3}
+#reg-eyes:checked ~ .ex-grid .feat .rb-eyes{opacity:1}
+#reg-nose:checked ~ .ex-grid .p-nose{background:var(--head);color:var(--midnight);box-shadow:none}
+#reg-nose:checked ~ .ex-grid .det-nose{display:block}
+#reg-nose:focus-visible ~ .ex-grid .p-nose{outline:3px solid var(--orange);outline-offset:2px}
+#reg-nose:checked ~ .ex-grid .stage .base{filter:brightness(.38) saturate(.5)}
+#reg-nose:checked ~ .ex-grid .stage .lay{opacity:.1}
+#reg-nose:checked ~ .ex-grid .stage .lay-nose{opacity:1}
+#reg-nose:checked ~ .ex-grid .stage .dots{opacity:.12}
+#reg-nose:checked ~ .ex-grid .feat .rb{opacity:.3}
+#reg-nose:checked ~ .ex-grid .feat .rb-nose{opacity:1}
+#reg-mouth:checked ~ .ex-grid .p-mouth{background:var(--head);color:var(--midnight);box-shadow:none}
+#reg-mouth:checked ~ .ex-grid .det-mouth{display:block}
+#reg-mouth:focus-visible ~ .ex-grid .p-mouth{outline:3px solid var(--orange);outline-offset:2px}
+#reg-mouth:checked ~ .ex-grid .stage .base{filter:brightness(.38) saturate(.5)}
+#reg-mouth:checked ~ .ex-grid .stage .lay{opacity:.1}
+#reg-mouth:checked ~ .ex-grid .stage .lay-mouth{opacity:1}
+#reg-mouth:checked ~ .ex-grid .stage .dots{opacity:.12}
+#reg-mouth:checked ~ .ex-grid .feat .rb{opacity:.3}
+#reg-mouth:checked ~ .ex-grid .feat .rb-mouth{opacity:1}
+#reg-face_contour:checked ~ .ex-grid .p-face_contour{background:var(--head);color:var(--midnight);box-shadow:none}
+#reg-face_contour:checked ~ .ex-grid .det-face_contour{display:block}
+#reg-face_contour:focus-visible ~ .ex-grid .p-face_contour{outline:3px solid var(--orange);outline-offset:2px}
+#reg-face_contour:checked ~ .ex-grid .stage .base{filter:brightness(.38) saturate(.5)}
+#reg-face_contour:checked ~ .ex-grid .stage .lay{opacity:.1}
+#reg-face_contour:checked ~ .ex-grid .stage .lay-face_contour{opacity:1}
+#reg-face_contour:checked ~ .ex-grid .stage .dots{opacity:.12}
+#reg-face_contour:checked ~ .ex-grid .feat .rb{opacity:.3}
+#reg-face_contour:checked ~ .ex-grid .feat .rb-face_contour{opacity:1}
 </style>
 """
 
@@ -638,55 +791,9 @@ def page_study() -> None:
   dropped. 9,877 frames show an expression in progress, and those are the frames the model learns from.</p>
 </div>""")
 
-    # ---- nine expressions (carousel)
-    ss = st.session_state
-    ss.setdefault("exp_idx", 0)
-
-    def step(d):
-        ss.exp_idx = (ss.exp_idx + d) % len(EXPRESSIONS)
-
-    def pick(i):
-        ss.exp_idx = i
-
-    i = ss.exp_idx
-    key, name, definition, frames = EXPRESSIONS[i]
-    w = zw["per"].get(key, zw["overall"])
-    per_class = key in zw["per"]
-    tot = sum(w.values()) or 1.0
-    order = sorted(ZONE_ORDER, key=lambda z: w[z], reverse=True)
-    mx = max(w.values()) or 1.0
-    bars = "".join(f'<div class="br{" top" if z == order[0] else ""}"><span>{ZONE_NAME[z]}</span>'
-                   f'<i><b style="width:{100 * w[z] / mx:.0f}%"></b></i><em>{100 * w[z] / tot:.0f}%</em></div>'
-                   for z in order)
-    source = "for this expression" if per_class else "model-level, the same for every expression"
+    # ---- nine expressions: pure HTML/CSS (radio buttons), so switching never reruns the app
     with st.container(key="darkband"):
-        gx('<span class="eyebrow">Expressions</span><h2>Nine expressions and their definitions.</h2>')
-        left, right = st.columns([1.25, 0.75], gap="large")
-        with left:
-            with st.container(key="exp_card"):
-                gx(f"""
-<div class="cx-top">
-  <div><span class="count">{i + 1} / {len(EXPRESSIONS)}</span><h3 class="card-name">{E(name)}</h3><p class="def">{E(definition)}</p></div>
-  <figure class="face-stage"><img alt="{E(name)}, one raw active frame from the dataset" src="{asset_uri(f'exp_{key}.jpg')}"></figure>
-</div>
-<p class="where">Most weight on {ZONE_NAME[order[0]].lower()} ({100 * w[order[0]] / tot:.0f}% of the five regions,
-{source}). An estimate from the model, not a causal effect.</p>
-<div class="br-list" aria-label="Share of zone importance across the five regions">{bars}</div>
-<p class="fr">{frames:,} active frames of this expression. The figure is one example frame from signer B.</p>""")
-                with st.container(horizontal=True, key="exp_ctrl"):
-                    st.button("←", key="exp_prev", on_click=step, args=(-1,), help="Previous expression")
-                    st.button("→", key="exp_next", on_click=step, args=(1,), help="Next expression")
-                    if st.button("See all nine", key="exp_all"):
-                        all_expressions_dialog()
-        with right, st.container(key="thumbs"):
-            for r in range(3):
-                cols = st.columns(3, gap="small")
-                for c in range(3):
-                    j = 3 * r + c
-                    with cols[c]:
-                        with st.container(key=f"thumb_{j}{'__on' if j == i else ''}"):
-                            st.button(f"{j + 1:02d}  \n{EXPRESSIONS[j][1]}", key=f"thumb_btn_{j}",
-                                      on_click=pick, args=(j,), width="stretch")
+        gx('<span class="eyebrow">Expressions</span><h2>Nine expressions and their definitions.</h2>' + carousel_html(zw))
 
     # ---- the model and its scores
     f1_rows = "".join(
@@ -714,50 +821,84 @@ signers (80/10/10). Relative and topics are the weakest classes. Source: per_cla
     cta("demo", "Try the Demo", "orange", "study_demo")
 
 
-@st.dialog("All nine expressions", width="large")
-def all_expressions_dialog() -> None:
-    gx('<div class="all-grid">' + "".join(f"<div><b>{E(n)}</b><span>{E(d)}</span></div>"
-                                          for _, n, d, _ in EXPRESSIONS) + "</div>")
+ARROW_L = '<span aria-hidden="true" class="arw">\u2190</span>'   # st.html drops <svg>, so plain arrows
+ARROW_R = '<span aria-hidden="true" class="arw">\u2192</span>'
+
+
+def carousel_html(zw: dict) -> str:
+    """Nine cards + nine tabs + an 'all nine' window. Radio inputs pick the card; CSS does the rest."""
+    n = len(EXPRESSIONS)
+    radios = "".join(f'<input class="vh" type="radio" name="exp" id="exp-{i}" aria-label="{E(nm)}"{" checked" if i == 0 else ""}>'
+                     for i, (_, nm, _, _) in enumerate(EXPRESSIONS))
+    cards, tabs = [], []
+    for i, (key, name, definition, frames) in enumerate(EXPRESSIONS):
+        w = zw["per"].get(key, zw["overall"])
+        tot = sum(w.values()) or 1.0
+        mx = max(w.values()) or 1.0
+        order = sorted(ZONE_ORDER, key=lambda z: w[z], reverse=True)
+        bars = "".join(f'<div class="br{" top" if z == order[0] else ""}"><span>{ZONE_NAME[z]}</span>'
+                       f'<i><b style="width:{100 * w[z] / mx:.0f}%"></b></i><em>{100 * w[z] / tot:.0f}%</em></div>'
+                       for z in order)
+        source = "for this expression" if key in zw["per"] else "model-level, the same for every expression"
+        cards.append(f"""<div class="card-exp c{i}">
+<div class="cx-top">
+  <div><span class="count">{i + 1} / {n}</span><h3 class="card-name">{E(name)}</h3><p class="def">{E(definition)}</p></div>
+  <figure class="face-stage"><img alt="{E(name)}, one raw active frame from the dataset" src="{asset_uri(f'exp_{key}.jpg')}"></figure>
+</div>
+<p class="where">Most weight on {ZONE_NAME[order[0]].lower()} ({100 * w[order[0]] / tot:.0f}% of the five regions,
+{source}). An estimate from the model, not a causal effect.</p>
+<div class="br-list" aria-label="Share of zone importance across the five regions">{bars}</div>
+<p class="fr">{frames:,} active frames of this expression. The figure is one example frame from signer B.</p>
+<div class="ctrl"><label class="cbtn" for="exp-{(i - 1) % n}" title="Previous expression">{ARROW_L}</label>
+<label class="cbtn" for="exp-{(i + 1) % n}" title="Next expression">{ARROW_R}</label>
+<label class="cbtn all" for="allnine">See all nine</label></div></div>""")
+        tabs.append(f'<label class="th th{i}" for="exp-{i}"><small>{i + 1:02d}</small>{E(name)}</label>')
+    grid = "".join(f"<div><b>{E(nm)}</b><span>{E(d)}</span></div>" for _, nm, d, _ in EXPRESSIONS)
+    return f"""<div class="car">{radios}<input class="vh" type="checkbox" id="allnine" aria-label="Show all nine expressions">
+<div class="car-grid"><div class="cards" aria-live="polite">{"".join(cards)}</div>
+<div class="thumbs" aria-label="Expressions">{"".join(tabs)}</div></div>
+<div class="modal" role="dialog" aria-label="All nine expressions"><label class="backdrop" for="allnine"></label>
+<div class="dlg"><h3>All nine expressions</h3><div class="all-grid">{grid}</div><label class="close-btn" for="allnine">Close</label></div></div>
+<p class="car-hint">Pick an expression, or use the arrows on the card. With a keyboard: Tab to the list, then the arrow keys.</p></div>"""
 
 
 def page_face() -> None:
     zw = load_zone_weights()
     w = zw["overall"]
     ranks = rank_colours(w)
+    tot = sum(w.values()) or 1.0
+    order = sorted(ZONE_ORDER, key=w.get, reverse=True)
+    opts = ["all"] + order
+    radios = "".join(f'<input class="vh" type="radio" name="reg" id="reg-{o}" aria-label="{"All regions" if o == "all" else ZONE_NAME[o]}"'
+                     f'{" checked" if o == "all" else ""}>' for o in opts)
+    pills = "".join(f'<label class="pill p-{o}" for="reg-{o}" style="--c:{hexrgb(ranks[o]) if o != "all" else "transparent"}">'
+                    f'{"All regions" if o == "all" else ZONE_NAME[o]}</label>' for o in opts)
+    dets = ['<div class="det det-all"><h3>Five regions</h3><p>Pick a region to see it alone. The other regions dim.</p>'
+            '<p class="note2">Colours show each region\'s rank: red is the top third, amber the middle, green the bottom.</p></div>']
+    for k, z in enumerate(order):
+        desc, note = ZONE_TEXT[z]
+        dets.append(f'<div class="det det-{z}"><h3>{ZONE_NAME[z]}</h3><p>{E(desc)}</p>'
+                    f'<p class="note2">{E(note)} Rank {k + 1} of 5 in zone importance.</p></div>')
+    rows = "".join(f'<div class="rb rb-{z}"><span>{ZONE_NAME[z]}</span><span class="t"><span class="f" '
+                   f'style="width:{100 * (w[z] / tot) / 0.40:.1f}%;background:{hexrgb(ranks[z])}"></span></span>'
+                   f'<span class="v">{100 * w[z] / tot:.1f}%</span></div>' for z in order)
+    lays = "".join(f'<img class="lay lay-{z}" alt="" src="{layer_uri(z, ranks[z])}">' for z in ZONE_ORDER)
     gx(f"""
 <figure class="face-banner page-in"><div class="fb-frame"><img alt="A face with the landmark mesh drawn over it" src="{asset_uri('face_banner.jpg')}">
 <span class="fb-tag">Landmark map, one frame</span></div>
 <div class="fb-facts"><div><b>100</b>face points per frame</div><div><b>9</b>expression classes</div><div><b>0</b>photos stored by the demo</div></div></figure>
 <div class="sec"><span class="eyebrow">Explore the face</span>
-<h2>Five regions. <span style="color:var(--orange)">Each one matters differently.</span></h2></div>""")
-    order = sorted(ZONE_ORDER, key=w.get, reverse=True)
-    left, right = st.columns(2, gap="large")
-    with right:
-        sel = st.pills("Face regions", ["all"] + order, default="all", key="face_region", label_visibility="collapsed",
-                       format_func=lambda z: "All regions" if z == "all" else ZONE_NAME[z])
-        sel = None if sel in (None, "all") else sel
-        if sel:
-            desc, note = ZONE_TEXT[sel]
-            title, rank = ZONE_NAME[sel], order.index(sel) + 1
-            note = f"{note} Rank {rank} of 5 in zone importance."
-        else:
-            title = "Five regions"
-            desc = "Pick a region to see it alone. The other regions dim."
-            note = "Colours show each region's rank: red is the top third, amber the middle, green the bottom."
-        tot = sum(w.values()) or 1.0
-        rows = "".join(
-            f'<div class="rb{" dim" if sel and z != sel else ""}"><span>{ZONE_NAME[z]}</span><span class="t"><span class="f" '
-            f'style="width:{100 * (w[z] / tot) / 0.40:.1f}%;background:{hexrgb(ranks[z])}"></span></span>'
-            f'<span class="v">{100 * w[z] / tot:.1f}%</span></div>' for z in order)
-        gx(f"""<div class="detail" aria-live="polite"><h3>{E(title)}</h3><p>{E(desc)}</p><p class="note2">{E(note)}</p></div>
-<div class="feat"><h3 style="font-size:20px">Zone importance</h3><div class="result-bars">{rows}</div>
-<p>How much the validation macro-F1 drops when the region is left out and the MLP is retrained (ablation),
-shown as a share of the five. It describes the model, not one face, and it is an estimate, not a causal effect.</p></div>""")
-    with left:
-        lays = "".join(f'<img class="lay{" on" if z == sel else ""}" alt="" src="{layer_uri(z, ranks[z])}">' for z in ZONE_ORDER)
-        gx(f"""<div class="stage{" focus" if sel else ""}">
-<img class="base" alt="Example face photo, front-facing" src="{asset_uri('hero_face.jpg')}">{lays}
-<img class="dots" alt="" src="{asset_uri('layer_dots.png')}"></div>""")
+<h2>Five regions. <span style="color:var(--orange)">Each one matters differently.</span></h2></div>
+<div class="explore">{radios}<div class="ex-grid">
+  <div class="stage"><img class="base" alt="Example face photo, front-facing" src="{asset_uri('hero_face.jpg')}">{lays}
+  <img class="dots" alt="" src="{asset_uri('layer_dots.png')}"></div>
+  <div><div class="pills" role="group" aria-label="Face regions">{pills}</div>
+    <div class="detail" aria-live="polite">{"".join(dets)}</div>
+    <div class="feat"><h3 style="font-size:20px">Zone importance</h3><div class="result-bars">{rows}</div>
+    <p>How much the validation macro-F1 drops when the region is left out and the MLP is retrained (ablation),
+    shown as a share of the five. It describes the model, not one face, and it is an estimate, not a causal effect.</p></div>
+  </div>
+</div></div>""")
     cta("demo", "Try the Demo", "orange", "face_demo")
 
 
@@ -826,10 +967,8 @@ def page_demo() -> None:
         if f is not None:
             data, label = f.getvalue(), "camera photo"
     elif isinstance(src, tuple) and src[0] == "example":
-        p = os.path.join(EXAMPLES, os.path.basename(src[1]))
-        if os.path.exists(p):
-            with open(p, "rb") as fh:
-                data, label = fh.read(), src[1]
+        if os.path.exists(os.path.join(EXAMPLES, os.path.basename(src[1]))):
+            data, label = example_bytes(src[1]), "example photo"
     photo = None
     if data:
         h = hashlib.sha1(data).hexdigest()[:12]
@@ -855,12 +994,10 @@ def page_demo() -> None:
                     cols = st.columns(len(exs), gap="small")
                 for c, name in zip(cols, exs):
                     with c:
-                        st.image(os.path.join(EXAMPLES, name), width="stretch")
-                        tag = re.sub(r"^\d+[._]?", "", os.path.splitext(name)[0]).split("_")[0].lower()
+                        gx(f'<img class="ex-img" alt="Example face photo" src="data:image/jpeg;base64,'
+                           f'{base64.b64encode(example_bytes(name)).decode()}">')
                         st.button("Try", key=f"demo_ex_{name}", on_click=on_example, args=(name,),
                                   width="stretch")
-                        if tag in POSED:
-                            gx(f'<p class="ex-cap">Posed as {E(POSED[tag])}</p>')
             if st.toggle("Use the camera", key="demo_cam_on"):
                 st.camera_input("Take a photo", key=f"demo_cam_{n}", on_change=on_camera)
 
@@ -975,21 +1112,18 @@ eyes, face included. You can be part of the story too.</p>""")
                 else:
                     st.caption("Copy this page's address from your browser and share the Demo page.")
         if ss.get("voice"):
-            gx('<p class="msg">Thank you. Your voice helps make room for Deaf signers.</p>')
+            gx('<p class="msg">Thank you. Your voice and active participation in this project will help make room '
+               'for people in the signing community.</p>')
     with right:
         gx(f'<div class="faceCard"><img alt="Portrait photo used as a stock image with a landmark overlay for illustration" src="{asset_uri("portrait_side.jpg")}"></div>')
     gx("""<div class="help">
-<div><span class="mono">01</span><h3>Say Hello</h3><p>Start with a greeting in Libras, or ask a Deaf friend how they like to communicate.</p></div>
+<div><span class="mono">01</span><h3>Say Hello</h3><p>Start with a greeting in sign language, or ask a friend in the community how they like to communicate.</p></div>
 <div><span class="mono">02</span><h3>Listen</h3><p>Let Deaf signers lead. Watch, ask and learn before you decide anything for them.</p></div>
 <div><span class="mono">03</span><h3>Make Space</h3><p>Ask for captions, interpreters or visual alerts at the events you help run.</p></div>
 <div><span class="mono">04</span><h3>Share the Story</h3><p>Pass this study on to a classmate or teacher, and say what you learned.</p></div>
 </div>
 <div class="sec"><span class="eyebrow">Learn and support</span>
-<div class="learn">
-<a href="https://www.gov.br/ines/pt-br/assuntos/libras/informes-curso-de-libras" target="_blank" rel="noopener"><b>INES Libras course</b><span>Official course notices from INES.</span></a>
-<a href="https://feneis.org.br" target="_blank" rel="noopener"><b>FENEIS</b><span>The Deaf-led national federation in Brazil.</span></a>
-<a href="https://wfdeaf.org" target="_blank" rel="noopener"><b>World Federation of the Deaf</b><span>The global federation of national Deaf organizations.</span></a>
-</div></div>""")
+<div class="learn">""" + "".join(f'<a href="{u}" target="_blank" rel="noopener"><b>{E(h)}</b><span>{E(d)}</span></a>' for h, d, u in LEARN) + """</div></div>""")
     with st.container(key="band"):
         gx("""<div class="band"><h2>Everyone belongs in the conversation.</h2>
 <p>Thanks for stopping by. Explore the demo, share what you learned, and help us make room for every voice.</p></div>""")
@@ -999,9 +1133,16 @@ eyes, face included. You can be part of the story too.</p>""")
 
 
 def page_about() -> None:
-    team = "".join(f"""<div class="member"><div class="photo" role="img" aria-label="Photo of team member {k + 1}">Photo</div>
-<dl class="meta"><div><dt>Name</dt><dd>{E(nm)}</dd></div><div><dt>Role</dt><dd>{E(rl)}</dd></div><div><dt>Email</dt><dd>{E(em)}</dd></div></dl></div>"""
-                   for k, (nm, rl, em) in enumerate(TEAM))
+    def photo(k, nm, pic):
+        uri = asset_uri(pic)
+        if uri:
+            return f'<img class="pic" alt="Photo of {E(nm)}" src="{uri}">'
+        return f'<div class="photo" role="img" aria-label="Photo of team member {k + 1}">Photo</div>'
+
+    team = "".join(f"""<div class="member">{photo(k, nm, pic)}
+<dl class="meta"><div><dt>Name</dt><dd>{E(nm)}</dd></div><div><dt>Role</dt><dd>{E(rl)}</dd></div>
+<div><dt>Email</dt><dd><a href="mailto:{E(em)}">{E(em).replace("@", "<wbr>@")}</a></dd></div></dl></div>"""
+                   for k, (nm, rl, em, pic) in enumerate(TEAM))
     gx(f"""
 <div class="phead about bleed page-in"><div class="art" aria-hidden="true" style="background-image:url('{asset_uri('portrait_side.jpg')}')"></div>
 <div class="wrap"><div class="in"><span class="eyebrow">About</span><h1>The people <em>and the data.</em></h1></div></div></div>
@@ -1022,7 +1163,7 @@ def page_about() -> None:
 NAV_MAIN = [("home", "Home", "Where the face speaks grammar."),
             ("study", "The Study", "Nine expressions and how the model reads them."),
             ("demo", "Demo", "Upload a photo and see which regions matter."),
-            ("action", "Take Action", "Learn, share and support Libras signers.")]
+            ("action", "Take Action", "Learn, share and support the signing community.")]
 NAV_MORE = [("face", "Explore the Face"), ("how", "How It Works"), ("about", "About")]
 PAGE_FUNCS = {"home": page_home, "study": page_study, "face": page_face, "how": page_how,
               "demo": page_demo, "action": page_action, "about": page_about}
@@ -1040,23 +1181,31 @@ def build_pages() -> dict:
     return PAGES
 
 
+CHEVRON = '<i aria-hidden="true"></i>'  # drawn with CSS borders (st.html drops <svg>)
+
+
 def draw_header(current: str) -> None:
-    with st.container(key="topbar"):
-        cols = st.columns([0.75, 1, 1, 1, 1, 0.75], gap="medium", vertical_alignment="top")
-        with cols[0]:
-            with st.container(key="ring"):
-                st.page_link(PAGES["home"], label="Libras")
-        for col, (k, label, desc) in zip(cols[1:5], NAV_MAIN):
-            with col:
-                with st.container(key=f"nav_{k}{'__on' if k == current else ''}"):
-                    st.page_link(PAGES[k], label=label)
-                    st.html(f'<span class="navd">{E(desc)}</span>')
-        with cols[5]:
-            with st.container(key="more"):
-                more_label = next((t for k, t in NAV_MORE if k == current), "More pages")
-                with st.popover(more_label):
-                    for k, label in NAV_MORE:
+    with st.container(key="hdr"):
+        with st.container(key="topbar"):
+            cols = st.columns([0.75, 1, 1, 1, 1, 0.75], gap="medium", vertical_alignment="top")
+            with cols[0]:
+                with st.container(key="ring"):
+                    st.page_link(PAGES["home"], label="Libras")
+            for col, (k, label, desc) in zip(cols[1:5], NAV_MAIN):
+                with col:
+                    with st.container(key=f"nav_{k}{'__on' if k == current else ''}"):
                         st.page_link(PAGES[k], label=label)
+                        st.html(f'<span class="navd">{E(desc)}</span>')
+            with cols[5]:
+                with st.container(key="more"):
+                    more_label = next((t for k, t in NAV_MORE if k == current), "More pages")
+                    with st.popover(more_label):
+                        for k, label in NAV_MORE:
+                            st.page_link(PAGES[k], label=label)
+        # the arrow: a checkbox + label, so collapsing is instant and needs no rerun
+        st.html(f'<input class="vh" type="checkbox" id="hdr-collapse" aria-label="Collapse the header">'
+                f'<label class="hdr-toggle" for="hdr-collapse" title="Collapse or expand the header">'
+                f'<span class="chip"><span class="chev">{CHEVRON}</span></span></label>')
 
 
 def draw_footer() -> None:
